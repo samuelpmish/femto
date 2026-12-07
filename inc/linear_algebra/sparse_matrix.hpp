@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -67,6 +68,10 @@ using triplet = std::tuple<int, int, double>;
 enum class Symmetry { Unsymmetric, Symmetric, Hermitian };
 enum class Definiteness { Indefinite, PositiveDefinite, PositiveSemidefinite };
 
+// which entries a matrix stores: all of them, or (for a symmetric matrix)
+// only those on and above the diagonal, col >= row
+enum class Storage { Full, Upper };
+
 template < memory::space mem_space = memory::space::cpu >
 struct sparse_matrix;
 
@@ -76,6 +81,8 @@ struct sparse_matrix_slice {
   std::vector<int> rows;
   std::vector<int> cols; // sorted
 
+  // sets the stored entries among rows x cols to func(row, col): for an upper
+  // triangle (Storage::Upper), only those on and above the diagonal
   void operator=(std::function< double(int, int) > func);
 };
 
@@ -109,7 +116,8 @@ struct sparse_matrix : public sparsity_pattern<mem_space> {
     pattern_type(other),
     values(other.values),
     symmetry(other.symmetry),
-    definiteness(other.definiteness) {}
+    definiteness(other.definiteness),
+    storage(other.storage) {}
 
   template < memory::space other_space >
   sparse_matrix& operator=(const sparse_matrix<other_space> & other) {
@@ -117,6 +125,7 @@ struct sparse_matrix : public sparsity_pattern<mem_space> {
     values = other.values;
     symmetry = other.symmetry;
     definiteness = other.definiteness;
+    storage = other.storage;
     return *this;
   }
 
@@ -142,13 +151,20 @@ struct sparse_matrix : public sparsity_pattern<mem_space> {
   vector operator()(const vector & x) const {
     CHECK_FOR_SIZE_MISMATCH(x.sz, ncols);
     vector Ax(nrows);
+    multiply(x.ptr, Ax.ptr);
+    return Ax;
+  }
+
+  // Ax = A x, where an upper triangle (Storage::Upper) stands for the
+  // symmetric matrix: each entry above the diagonal also adds its transpose
+  void multiply(const double * x, double * Ax) const {
+    for (int i = 0; i < nrows; i++) { Ax[i] = 0.0; }
     for (int i = 0; i < nrows; i++) {
-      Ax[i] = 0.0;
       for (int p = row_ptr[i]; p < row_ptr[i+1]; p++) {
         Ax[i] += values[p] * x[col_ind[p]];
+        if (storage == Storage::Upper && col_ind[p] != i) { Ax[col_ind[p]] += values[p] * x[i]; }
       }
     }
-    return Ax;
   }
 
   vector_expr operator()(const vector_view & x) const {
@@ -157,12 +173,7 @@ struct sparse_matrix : public sparsity_pattern<mem_space> {
       [&](double * Ax) {
         femto::timer stopwatch;
         stopwatch.start();
-        for (int i = 0; i < nrows; i++) {
-          Ax[i] = 0.0;
-          for (int p = row_ptr[i]; p < row_ptr[i+1]; p++) {
-            Ax[i] += values[p] * x[col_ind[p]];
-          }
-        }
+        multiply(x.ptr, Ax);
         stopwatch.stop();
         if (print_timings) {
           std::cout << "sparse matvec time: " << stopwatch.elapsed() * 1000.0 << "ms" << std::endl;
@@ -172,8 +183,10 @@ struct sparse_matrix : public sparsity_pattern<mem_space> {
     };
   }
 
-  // assumes that col exists in the given row
+  // assumes that col exists in the given row (or, in an upper triangle, that
+  // the entry or its transpose is stored)
   int search_row_for_given_column(int row, int col) const {
+    if (storage == Storage::Upper && row > col) { std::swap(row, col); }
     for (int i = row_ptr[row]; i < row_ptr[row+1]; i++) {
       if (col_ind[i] == col) {
         return i;
@@ -196,6 +209,7 @@ struct sparse_matrix : public sparsity_pattern<mem_space> {
 
   Symmetry symmetry = Symmetry::Unsymmetric;
   Definiteness definiteness = Definiteness::Indefinite;
+  Storage storage = Storage::Full;
 
 };
 
@@ -237,6 +251,14 @@ inline gpu_vector dot(
 sparse_matrix<> triu(const sparse_matrix<> & A);
 
 sparse_matrix<> tril(const sparse_matrix<> & A);
+
+// A with every entry stored (Storage::Full): an upper triangle gets its
+// transposed entries, other matrices are copied as they are.  For consumers
+// that need the full matrix, e.g. an unsymmetric factorization
+sparse_matrix<> expand(const sparse_matrix<> & A);
+#ifdef NDARRAY_ENABLE_CUDA
+sparse_matrix<memory::space::gpu> expand(const sparse_matrix<memory::space::gpu> & A);
+#endif
 
 // sparse direct solver backends. The Eigen solvers are always available;
 // MKL PARDISO is compiled in when found, PaStiX whenever MKL isn't (or when

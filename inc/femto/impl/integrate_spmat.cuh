@@ -198,6 +198,7 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
   uint32_t qpts_per_element,
   uint32_t JT,
   bool stage_tables,
+  bool upper,
   nd::view<const uint32_t, 1, memory::space::gpu> upper_pairs,
   nd::view<const uint32_t, 1, memory::space::gpu> tile_offsets) {
 
@@ -469,13 +470,14 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
       for (uint32_t r = 0; r < RI; r++) {
         const uint32_t I = I0 + r;
         const uint32_t J = j0 + jj;
-        if (I < NNt && (!symmetric || I <= J)) {
+        // the pairs I <= J of a symmetric matrix are either mirrored, so K_e
+        // is complete, or (upper) all it keeps, see ElementMatrices
+        if (I < NNt && (!(symmetric || upper) || I <= J)) {
+          const uint32_t block = upper ? upper_index(I, J, NNu) : I * NNu + J;
           for (uint32_t a = 0; a < BT; a++) {
             for (uint32_t b = 0; b < BU; b++) {
-              K_e(first_elem + l, (ci0 + a) * NCu + cj0 + b, I * NNu + J) = A[r][a][b];
-              // a symmetric matrix also gets the transposed entry, so K_e is
-              // complete and assemble() reads it as usual
-              if (symmetric && I < J) { K_e(first_elem + l, (cj0 + b) * NCu + ci0 + a, J * NNu + I) = A[r][a][b]; }
+              K_e(first_elem + l, (ci0 + a) * NCu + cj0 + b, block) = A[r][a][b];
+              if (symmetric && !upper && I < J) { K_e(first_elem + l, (cj0 + b) * NCu + ci0 + a, J * NNu + I) = A[r][a][b]; }
             }
           }
         }
@@ -502,7 +504,8 @@ void launch_element_matrix_kernel(nd::view<double, 3, memory::space::gpu> K_e,
                                   nd::view<const double, 3, memory::space::gpu> dxi_dX,
                                   nd::view<const double, 1, memory::space::gpu> det_dX_dxi,
                                   bool spatial,
-                                  bool symmetric) {
+                                  bool symmetric,
+                                  bool upper) {
   constexpr uint32_t gdim = dimension(geom);
   constexpr uint32_t tq = qshape(test_family, test_op, gdim);
   constexpr uint32_t uq = qshape(trial_family, trial_op, gdim);
@@ -590,7 +593,7 @@ void launch_element_matrix_kernel(nd::view<double, 3, memory::space::gpu> K_e,
     kernel<<<grid_size, dim3{bx(), 1, elem_per_block}, shmem_size()>>>(
         K_e, test_ids_out, trial_ids_out, test_el, trial_el, tangent, NCt, NCu, qoffset, test_offsets, trial_offsets,
         connectivity, elements, test_table, trial_table_view, weights_device, dxi_dX, det_dX_dxi, qpts_per_element, JT, stage_tables,
-        upper_pairs, tile_offsets);
+        upper, upper_pairs, tile_offsets);
     CUDA_CHECK(cudaGetLastError());
   };
 
@@ -628,7 +631,8 @@ void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
                            FunctionSpace psi,
                            const Domain<memory::space::gpu> & domain,
                            const DomainType type,
-                           const bool symmetric) {
+                           const bool symmetric,
+                           const bool upper) {
 
   // dofs are numbered over the whole mesh, quadrature data over the domain
   uint32_t gdim = domain.mesh.geometry_dimension;
@@ -647,6 +651,7 @@ void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
   GeometryInfo trial_offsets = scan(interior_nodes_per_geom(psi, gdim) * counts);
 
   out.test_space = phi;
+  out.upper = upper;
   out.trial_space = psi;
 
   uint32_t qoffset = 0;
@@ -664,7 +669,8 @@ void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
 
         FiniteElement<geom, test_family> test_el{phi.degree};
         FiniteElement<geom, trial_family> trial_el{psi.degree};
-        out.K[geom].resize({ne, phi.components * psi.components, test_el.num_nodes() * trial_el.num_nodes()});
+        uint32_t blocks = upper ? test_el.num_nodes() * (test_el.num_nodes() + 1) / 2 : test_el.num_nodes() * trial_el.num_nodes();
+        out.K[geom].resize({ne, phi.components * psi.components, blocks});
         out.test_ids[geom].resize({ne, test_el.num_nodes()});
         out.trial_ids[geom].resize({ne, trial_el.num_nodes()});
 
@@ -678,7 +684,7 @@ void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
 
         spmat_cuda::launch_element_matrix_kernel<geom, test_family, test_op, trial_family, trial_op>(
           out.K[geom], out.test_ids[geom], out.trial_ids[geom], tangent, qoffset, phi, psi, test_offsets, trial_offsets,
-          domain.mesh[geom], elements, domain.rule[geom].points, domain.rule[geom].weights, geom_dxi_dX, geom_det, spatial, symmetric);
+          domain.mesh[geom], elements, domain.rule[geom].points, domain.rule[geom].weights, geom_dxi_dX, geom_det, spatial, symmetric, upper);
       } else {
         FEMTO_ERROR("tangent action's input / output types do not fit this element geometry");
       }

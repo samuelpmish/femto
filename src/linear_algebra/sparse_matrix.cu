@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #include "linear_algebra/sparse_matrix.hpp"
@@ -26,6 +27,32 @@ __global__ void csr_matvec_kernel(
     sum += values[p] * x[col_ind[p]];
   }
   Ax[row] = sum;
+}
+
+// Ax += A x for an upper triangle standing for its symmetric matrix (Ax
+// zeroed first): each entry above the diagonal also adds its transpose.
+// ponytail: atomics, so the sums' order (and their last bits) vary from run
+// to run; a deterministic version would gather the transposed entries from
+// a column-major copy of the pattern
+__global__ void upper_csr_matvec_kernel(
+  size_t nrows,
+  const int * row_ptr,
+  const int * col_ind,
+  const double * values,
+  const double * x,
+  double * Ax) {
+  size_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= nrows) {
+    return;
+  }
+
+  double sum = 0.0;
+  for (int p = row_ptr[row]; p < row_ptr[row + 1]; p++) {
+    int col = col_ind[p];
+    sum += values[p] * x[col];
+    if (col != int(row)) { atomicAdd(&Ax[col], values[p] * x[row]); }
+  }
+  atomicAdd(&Ax[row], sum);
 }
 
 template < typename T >
@@ -76,6 +103,7 @@ sparse_matrix<memory::space::cpu>::operator=(
   copy_device_to_host(values, other.values);
   symmetry = other.symmetry;
   definiteness = other.definiteness;
+  storage = other.storage;
   return *this;
 }
 
@@ -136,7 +164,11 @@ gpu_vector dot(
   constexpr uint32_t block_size = 256;
   uint32_t grid_size = (uint32_t(A.nrows) + block_size - 1) / block_size;
 
-  if (A.nrows > 0) {
+  if (A.nrows > 0 && A.storage == Storage::Upper) {
+    memory::zero<double, memory::space::gpu>(Ax.ptr, Ax.size());
+    upper_csr_matvec_kernel<<<grid_size, block_size>>>(A.nrows, A.row_ptr.data(), A.col_ind.data(), A.values.data(), x.ptr, Ax.ptr);
+    CUDA_CHECK(cudaGetLastError());
+  } else if (A.nrows > 0) {
     csr_matvec_kernel<<<grid_size, block_size>>>(
       A.nrows,
       A.row_ptr.data(),
@@ -148,6 +180,13 @@ gpu_vector dot(
   }
 
   return Ax;
+}
+
+// ponytail: through the host, since the gpu only stores an upper triangle to
+// save memory; a device kernel would be the same two passes as the cpu one
+sparse_matrix<memory::space::gpu> expand(const sparse_matrix<memory::space::gpu> & A) {
+  if (A.storage == Storage::Full) { return A; }
+  return sparse_matrix<memory::space::gpu>(expand(sparse_matrix<>(A)));
 }
 
 } // namespace femto

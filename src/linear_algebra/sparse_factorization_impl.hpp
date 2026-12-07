@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -35,10 +36,17 @@ inline Eigen::Map<const Eigen::SparseMatrix<double, Eigen::RowMajor, int>> to_ei
 struct sparse_factorization::impl {
   virtual ~impl() = default;
 
-  // host matrices: the Eigen-interfaced backends take the column-major copy,
-  // other backends may override the CSR entry point directly
+  // host matrices: the Eigen-interfaced backends take the column-major copy
+  // (of the whole symmetric matrix, for an upper triangle), other backends
+  // may override the CSR entry point directly
   virtual void factorize(const eigen_sparse_matrix & A, bool analyze) = 0;
-  virtual void factorize(const sparse_matrix<> & A, bool analyze) { factorize(to_eigen(A), analyze); }
+  virtual void factorize(const sparse_matrix<> & A, bool analyze) {
+    if (A.storage == Storage::Upper) {
+      factorize(eigen_sparse_matrix(to_eigen(A).template selfadjointView<Eigen::Upper>()), analyze);
+    } else {
+      factorize(to_eigen(A), analyze);
+    }
+  }
   virtual void solve(Eigen::Map<const Eigen::VectorXd> b, Eigen::Map<Eigen::VectorXd> x) const = 0;
 
   // device matrices / vectors (pointers into device memory): cuDSS only

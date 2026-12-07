@@ -31,25 +31,41 @@ HOSTDEV inline int find_column(const int * col_ind, int begin, int end, int col)
   return (lo < end && col_ind[lo] == col) ? lo : -1;
 }
 
-// K(e, ci * NCu + cj, I * NNu + J), see ElementMatrices.  CSR row `row` is
-// test node row / NCt, component row % NCt; `values` and `cols` point at its
-// n entries (in place, or a staged copy).  The (J, cj) entries of an element
-// row are split across `stride` workers starting at `first`; within one
-// element they land in distinct columns, so only consecutive elements need
-// ordering (the __syncwarp below, over the workers in `mask`)
+// test nodes per element of element matrices K (see ElementMatrices)
+template < typename view_t >
+HOSTDEV uint32_t test_nodes(const view_t & K, uint32_t NNu, bool upper) { return upper ? NNu : K.shape[2] / NNu; }
+
+// entry (I, ci; J, cj) of element e's matrix, stored whole or as its upper
+// node blocks (see ElementMatrices)
+template < memory::space mem >
+HOSTDEV double element_entry(nd::view<const double, 3, mem> K, bool upper, uint32_t NNu, uint32_t NCu,
+                             uint32_t e, uint32_t I, uint32_t ci, uint32_t J, uint32_t cj) {
+  if (!upper) { return K(e, ci * NCu + cj, I * NNu + J); }
+  return (I <= J) ? K(e, ci * NCu + cj, upper_index(I, J, NNu)) : K(e, cj * NCu + ci, upper_index(J, I, NNu));
+}
+
+// adds the element rows of CSR row `row` (test node row / NCt, component
+// row % NCt) to `values` / `cols`, its n entries (in place, or a staged copy),
+// skipping columns below `min_col` (row, for Storage::Upper).  The (J, cj)
+// entries of an element row are split across `stride` workers starting at
+// `first`; within one element they land in distinct columns, so only
+// consecutive elements need ordering (the __syncwarp below, over the workers
+// in `mask`)
 template < memory::space mem >
 HOSTDEV void assemble_row(uint32_t row, uint32_t first, uint32_t stride, uint32_t mask,
                           double * values,
                           const int * cols,
                           int n,
+                          int min_col,
                           nd::view<const double, 3, mem> K,
+                          bool upper,
                           nd::view<const uint32_t, 2, mem> trial_ids,
                           nd::view<const uint32_t, 1, mem> lut_offsets,
                           nd::view<const uint32_t, 1, mem> lut_ids,
                           uint32_t test_components,
                           uint32_t trial_components) {
   const uint32_t NNu = trial_ids.shape[1];
-  const uint32_t NNt = K.shape[2] / NNu;
+  const uint32_t NNt = test_nodes(K, NNu, upper);
   const uint32_t NCu = trial_components;
   const uint32_t node = row / test_components;
   const uint32_t ci = row % test_components;
@@ -60,8 +76,10 @@ HOSTDEV void assemble_row(uint32_t row, uint32_t first, uint32_t stride, uint32_
     for (uint32_t idx = first; idx < NNu * NCu; idx += stride) {
       uint32_t J = idx % NNu;
       uint32_t cj = idx / NNu;
-      int pos = find_column(cols, 0, n, int(trial_ids(e, J) * NCu + cj));
-      if (pos >= 0) { values[pos] += K(e, ci * NCu + cj, I * NNu + J); }
+      int col = int(trial_ids(e, J) * NCu + cj);
+      if (col < min_col) { continue; }
+      int pos = find_column(cols, 0, n, col);
+      if (pos >= 0) { values[pos] += element_entry<mem>(K, upper, NNu, NCu, e, I, ci, J, cj); }
     }
 #ifdef __CUDA_ARCH__
     __syncwarp(mask);
@@ -76,12 +94,10 @@ template < memory::space mem, typename callable >
 void assemble_by_geometry(sparse_matrix<mem> & A, const ElementMatrices<mem> & em, const Domain<mem> & domain, const callable & run) {
 
   if (A.nnz == 0) {
-    // keeping what was declared about A (see integrate())
-    Symmetry symmetry = A.symmetry;
-    Definiteness definiteness = A.definiteness;
-    A = blank_sparse_matrix(em.test_space, em.trial_space, domain);
-    A.symmetry = symmetry;
-    A.definiteness = definiteness;
+    // only the pattern and values: what was declared about A stays (see integrate())
+    sparse_matrix<mem> blank = blank_sparse_matrix(em.test_space, em.trial_space, domain, A.storage == Storage::Upper);
+    static_cast<sparsity_pattern<mem> &>(A) = blank;
+    A.values = blank.values;
   }
 
   uint32_t gdim = domain.geometry_dimension;

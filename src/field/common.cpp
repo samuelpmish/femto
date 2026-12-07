@@ -120,7 +120,7 @@ void fill_sparsity_pattern(std::vector< phmap::flat_hash_set< int > > & column_i
 
 }
 
-femto::sparse_matrix<> blank_sparse_matrix(FunctionSpace test, FunctionSpace trial, const Domain<> &domain) {
+femto::sparse_matrix<> blank_sparse_matrix(FunctionSpace test, FunctionSpace trial, const Domain<> &domain, bool upper) {
 
   auto phi = test;
   auto psi = trial;
@@ -158,6 +158,12 @@ femto::sparse_matrix<> blank_sparse_matrix(FunctionSpace test, FunctionSpace tri
     }
   });
 
+  if (upper) {
+    threadpool::parallel_for(nrows, [&](int i) {
+      phmap::erase_if(column_ids[i], [i](int col) { return col < i; });
+    });
+  }
+
   femto::sparse_matrix<> A;
   A.nrows = nrows;
   A.ncols = ncols;
@@ -188,7 +194,8 @@ femto::sparse_matrix<> blank_sparse_matrix(FunctionSpace test, FunctionSpace tri
 femto::sparse_matrix<memory::space::gpu> blank_sparse_matrix(
   FunctionSpace test,
   FunctionSpace trial,
-  const Domain<memory::space::gpu> & domain) {
+  const Domain<memory::space::gpu> & domain,
+  bool upper) {
   Mesh<> mesh_cpu = copy_to<memory::space::cpu>(domain.mesh);
   Domain<> domain_cpu(mesh_cpu, domain.rule, /* precompute_jacobians = */ false);
   foreach_geometry([&](auto geom) {
@@ -196,7 +203,7 @@ femto::sparse_matrix<memory::space::gpu> blank_sparse_matrix(
   });
   domain_cpu.num_qpts = domain.num_qpts;
   domain_cpu.geometry_dimension = domain.geometry_dimension;
-  return sparse_matrix<memory::space::gpu>(blank_sparse_matrix(test, trial, domain_cpu));
+  return sparse_matrix<memory::space::gpu>(blank_sparse_matrix(test, trial, domain_cpu, upper));
 }
 #endif
 

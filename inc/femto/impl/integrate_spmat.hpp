@@ -61,7 +61,8 @@ void batched_element_matrices(nd::view<double, 3> K_e,
                               const nd::view<const int> elements,
                               const nd::view<const double, 2> xi,
                               const nd::view<const double, 1> weights,
-                              const bool symmetric) {
+                              const bool symmetric,
+                              const bool upper) {
 
   constexpr uint32_t gdim = dimension(geom);
   constexpr uint32_t tq = qshape(test_family, test_op, gdim);
@@ -209,11 +210,12 @@ void batched_element_matrices(nd::view<double, 3> K_e,
 
         // K(I, J) = sum_q phi_I(q) . DB_J(q), one row at a time so the
         // innermost loop runs over J, contiguous in both DB and K_e; a
-        // symmetric matrix only computes J >= I, and copies the rest
+        // symmetric matrix only computes J >= I, and copies the rest unless
+        // it keeps just those (upper, see ElementMatrices)
         for (uint32_t c = 0; c < NCt * NCu; c++) {
           for (uint32_t I = 0; I < NNt; I++) {
             const uint32_t J0 = symmetric ? I : 0;
-            double * row = &K_e(e, c, I * NNu);
+            double * row = &K_e(e, c, 0) + (upper ? upper_index(I, I, NNu) - I : I * NNu);
             for (uint32_t J = J0; J < NNu; J++) { row[J] = 0.0; }
             for (uint32_t q = 0; q < qpts_per_element; q++) {
               const vec<tq> p = phi(q, I);
@@ -226,7 +228,7 @@ void batched_element_matrices(nd::view<double, 3> K_e,
             }
           }
         }
-        if (symmetric) {
+        if (symmetric && !upper) {
           for (uint32_t ci = 0; ci < NCt; ci++) {
             for (uint32_t cj = 0; cj < NCu; cj++) {
               for (uint32_t I = 1; I < NNt; I++) {
@@ -266,8 +268,8 @@ void batched_element_matrices(nd::view<double, 3> K_e,
               test_el.reorient(TransformationType::TransposePhysicalToParent, conn, r_e.data());
             }
 
-            for (uint32_t I = 0; I < NNt; I++) {
-              K_e(e, ci * NCu + cj, I * NNu + J) = r_e(I);
+            for (uint32_t I = 0; I < (upper ? J + 1 : NNt); I++) {
+              K_e(e, ci * NCu + cj, upper ? upper_index(I, J, NNu) : I * NNu + J) = r_e(I);
             }
           }
         }
@@ -285,7 +287,8 @@ void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
                            FunctionSpace psi,
                            const Domain<> & domain,
                            const DomainType type,
-                           const bool symmetric) {
+                           const bool symmetric,
+                           const bool upper) {
 
   // dofs are numbered over the whole mesh, quadrature data over the domain
   uint32_t gdim = domain.mesh.geometry_dimension;
@@ -296,6 +299,7 @@ void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
   GeometryInfo trial_offsets = scan(interior_nodes_per_geom(psi, gdim) * counts);
 
   out.test_space = phi;
+  out.upper = upper;
   out.trial_space = psi;
 
   uint32_t qoffset = 0;
@@ -312,7 +316,8 @@ void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
 
         FiniteElement<geom, test_family> test_el{phi.degree};
         FiniteElement<geom, trial_family> trial_el{psi.degree};
-        out.K[geom].resize({ne, phi.components * psi.components, test_el.num_nodes() * trial_el.num_nodes()});
+        uint32_t blocks = upper ? test_el.num_nodes() * (test_el.num_nodes() + 1) / 2 : test_el.num_nodes() * trial_el.num_nodes();
+        out.K[geom].resize({ne, phi.components * psi.components, blocks});
         out.test_ids[geom].resize({ne, test_el.num_nodes()});
         out.trial_ids[geom].resize({ne, trial_el.num_nodes()});
 
@@ -322,7 +327,7 @@ void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
           test_offsets, trial_offsets, domain.mesh.X, type,
           domain.mesh[geom], elements,
           domain.rule[geom].points, domain.rule[geom].weights,
-          symmetric
+          symmetric, upper
         );
       } else {
         FEMTO_ERROR("tangent action's input / output types do not fit this element geometry");

@@ -214,13 +214,16 @@ auto integrate(const T & integrand, const DomainWithType<memory::space::gpu> & d
 template < typename T >
 auto integrate_vjp(const T & d_dresidual, const Domain<> & domain);
 
-femto::sparse_matrix<> blank_sparse_matrix(FunctionSpace test, FunctionSpace trial, const Domain<> &domain);
+// the pattern of integrating test against trial over domain, with zero values;
+// `upper` keeps only the entries on and above the diagonal (Storage::Upper)
+femto::sparse_matrix<> blank_sparse_matrix(FunctionSpace test, FunctionSpace trial, const Domain<> &domain, bool upper = false);
 
 #ifdef NDARRAY_ENABLE_CUDA
 femto::sparse_matrix<memory::space::gpu> blank_sparse_matrix(
   FunctionSpace test,
   FunctionSpace trial,
-  const Domain<memory::space::gpu> & domain);
+  const Domain<memory::space::gpu> & domain,
+  bool upper = false);
 #endif
 
 template < DerivedQuantity test_dq, Family test_f, DerivedQuantity trial_dq, Family trial_f, memory::space mem_space >

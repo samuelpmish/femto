@@ -194,19 +194,53 @@ void symmetric_test(std::string filename, uint32_t p, uint32_t components, Domai
   auto phi = op<dq>(BasisFunction<f>(p, components));
 
   sparse_matrix<> K = integrate(dot(phi, C, phi), d_cpu);
-  sparse_matrix<> S;
-  S.symmetry = Symmetry::Symmetric;
-  S = integrate(dot(phi, C, phi), d_cpu);
   sparse_matrix<gpu> K_gpu = integrate(dot(phi, C_gpu, phi), d_gpu);
-  sparse_matrix<gpu> S_gpu;
-  S_gpu.symmetry = Symmetry::Symmetric;
-  S_gpu = integrate(dot(phi, C_gpu, phi), d_gpu);
-  sparse_matrix<> K_gpu_h = K_gpu, S_gpu_h = S_gpu;
+  sparse_matrix<> K_gpu_h = K_gpu;
+  EXPECT_TRUE(K.symmetry == Symmetry::Unsymmetric && K.storage == Storage::Full);
 
+  // declared symmetric with a full pattern already: half of each element
+  // matrix, mirrored, and the same full matrix
+  sparse_matrix<> S = K;
+  sparse_matrix<gpu> S_gpu = K_gpu;
+  S.symmetry = S_gpu.symmetry = Symmetry::Symmetric;
+  S = integrate(dot(phi, C, phi), d_cpu);
+  S_gpu = integrate(dot(phi, C_gpu, phi), d_gpu);
+  sparse_matrix<> S_gpu_h = S_gpu;
   EXPECT_LT(relative_error(K.values, S.values), 1.0e-14);
   EXPECT_LT(relative_error(K_gpu_h.values, S_gpu_h.values), 1.0e-14);
-  EXPECT_TRUE(S.symmetry == Symmetry::Symmetric && S_gpu_h.symmetry == Symmetry::Symmetric);
-  EXPECT_TRUE(K.symmetry == Symmetry::Unsymmetric);
+  EXPECT_TRUE(S.storage == Storage::Full && S_gpu_h.storage == Storage::Full);
+
+  // declared symmetric and empty: only the upper triangle, triu(K), which
+  // expand() turns back into K, and which multiplies like K
+  sparse_matrix<> U, triu_K = triu(K);
+  sparse_matrix<gpu> U_gpu;
+  U.symmetry = U_gpu.symmetry = Symmetry::Symmetric;
+  U = integrate(dot(phi, C, phi), d_cpu);
+  U_gpu = integrate(dot(phi, C_gpu, phi), d_gpu);
+  sparse_matrix<> U_gpu_h = U_gpu;
+  EXPECT_TRUE(U.storage == Storage::Upper && U_gpu_h.storage == Storage::Upper);
+  ASSERT_EQ(U.nnz, triu_K.nnz);
+  ASSERT_EQ(U_gpu_h.nnz, triu_K.nnz);
+  for (uint32_t i = 0; i < triu_K.nnz; i++) { ASSERT_EQ(U.col_ind[i], triu_K.col_ind[i]); }
+  EXPECT_LT(relative_error(triu_K.values, U.values), 1.0e-14);
+  EXPECT_LT(relative_error(triu_K.values, U_gpu_h.values), 1.0e-14);
+
+  sparse_matrix<> F = expand(U), F_gpu_h = expand(U_gpu);
+  ASSERT_EQ(F.nnz, K.nnz);
+  ASSERT_EQ(F_gpu_h.nnz, K.nnz);
+  for (uint32_t i = 0; i < K.nnz; i++) { ASSERT_EQ(F.col_ind[i], K.col_ind[i]); }
+  for (uint32_t i = 0; i <= K.nrows; i++) { ASSERT_EQ(F.row_ptr[i], K.row_ptr[i]); }
+  EXPECT_LT(relative_error(K.values, F.values), 1.0e-14);
+  EXPECT_LT(relative_error(K.values, F_gpu_h.values), 1.0e-14);
+  EXPECT_TRUE(F.storage == Storage::Full && F.symmetry == Symmetry::Symmetric);
+
+  vector x(uint32_t(K.ncols));
+  for (uint32_t i = 0; i < x.size(); i++) { x[i] = std::sin(1.0 + i); }
+  gpu_vector x_gpu = x;
+  vector Kx = dot(K, x), Ux = dot(U, x), Ux_gpu = dot(U_gpu, x_gpu);
+  nd::view<const double, 1> Kx_v{&Kx[0], {Kx.size()}}, Ux_v{&Ux[0], {Ux.size()}}, Ux_gpu_v{&Ux_gpu[0], {Ux_gpu.size()}};
+  EXPECT_LT(relative_error(Kx_v, Ux_v), 1.0e-13);
+  EXPECT_LT(relative_error(Kx_v, Ux_gpu_v), 1.0e-13);
 
   // element_integrate(..., symmetric) + assemble() gives the same matrix
   ElementMatrices<gpu> em = element_integrate(dot(phi, C_gpu, phi), d_gpu, true);

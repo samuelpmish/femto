@@ -63,25 +63,38 @@ int main(int argc, char * argv[]) {
 
   nd::view<const double, 5> C5{C.data(), C.shape};
   double t_element = best_ms([&]() {
-    femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::ISOPARAMETRIC, false);
+    femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::ISOPARAMETRIC, false, false);
   }, reps);
   double t_assemble = best_ms([&]() { assemble(K, em, domain); }, reps);
   double t_integrate = best_ms([&]() { K = integrate(integrand, iso); }, reps);
   double t_residual = best_ms([&]() { r = integrate(dot(f, grad(phi)), iso); }, reps);
 
-  // the same form declared self-adjoint
-  sparse_matrix<> S;
+  // the same form declared self-adjoint, into K's full pattern (half of each
+  // element matrix, mirrored) and into an empty matrix (upper triangles)
+  auto element_ms = [&](bool symmetric, bool upper) {
+    return best_ms([&]() {
+      femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::ISOPARAMETRIC, symmetric, upper);
+    }, reps);
+  };
+  sparse_matrix<> S = K;
   S.symmetry = Symmetry::Symmetric;
-  S = integrate(integrand, iso);
   double t_sym = best_ms([&]() { S = integrate(integrand, iso); }, reps);
-  double t_sym_element = best_ms([&]() {
-    femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::ISOPARAMETRIC, true);
-  }, reps);
+  double t_sym_element = element_ms(true, false);
+  double t_sym_assemble = best_ms([&]() { assemble(S, em, domain); }, reps);
+  sparse_matrix<> U;
+  U.symmetry = Symmetry::Symmetric;
+  U = integrate(integrand, iso);
+  double t_upper = best_ms([&]() { U = integrate(integrand, iso); }, reps);
+  double t_upper_element = element_ms(true, true);
+  double t_upper_assemble = best_ms([&]() { assemble(U, em, domain); }, reps);
   K = integrate(integrand, iso);
-  double sn = 0.0, sd = 0.0;
+  sparse_matrix<> triu_K = triu(K);
+  double sn = 0.0, sd = 0.0, un = 0.0, ud = 0.0;
   for (uint32_t i = 0; i < K.nnz; i++) { double d = S.values[i] - K.values[i]; sn += d * d; sd += K.values[i] * K.values[i]; }
-  printf("SYMMETRIC,%s_p%u_%s,integrate_ms,%.1f,%.1f,element_ms,%.1f,%.1f,rel_err,%.2e\n", prob.c_str(), p, tets ? "tet" : "hex",
-         t_integrate, t_sym, t_element, t_sym_element, std::sqrt(sn / sd));
+  for (uint32_t i = 0; i < triu_K.nnz; i++) { double d = U.values[i] - triu_K.values[i]; un += d * d; ud += triu_K.values[i] * triu_K.values[i]; }
+  printf("SYMMETRIC,%s_p%u_%s,integrate_ms,%.1f,%.1f,%.1f,element_ms,%.1f,%.1f,%.1f,assemble_ms,%.1f,%.1f,%.1f,nnz,%zu,%zu,rel_err,%.2e,%.2e\n",
+         prob.c_str(), p, tets ? "tet" : "hex", t_integrate, t_sym, t_upper, t_element, t_sym_element, t_upper_element,
+         t_assemble, t_sym_assemble, t_upper_assemble, K.nnz, U.nnz, std::sqrt(sn / sd), std::sqrt(un / ud));
 
   double norm = 0.0;
   for (uint32_t i = 0; i < K.nnz; i++) { norm += K.values[i] * K.values[i]; }

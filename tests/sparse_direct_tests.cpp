@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #include <cmath>
@@ -56,6 +57,36 @@ static void check_backend(SparseFactorizationBackend backend, bool symmetric) {
   invA.update(A);
   vector y = dot(invA, b);
   EXPECT_LT(relative_residual(A, y, b), 1.0e-10);
+}
+
+// the symmetric model matrix stored as its upper triangle (Storage::Upper):
+// every backend solves it like the full one, and A(x) multiplies like it
+static void check_upper(SparseFactorizationBackend backend) {
+  sparse_matrix<> A = model_matrix(20, false);
+  sparse_matrix<> U = triu(A);
+  U.storage = Storage::Upper;
+  U.symmetry = A.symmetry;
+  U.definiteness = A.definiteness;
+  vector b = ones(int(A.nrows));
+  vector Ab = A(b), Ux = U(b);
+  for (uint32_t i = 0; i < b.size(); i++) { EXPECT_NEAR(Ux[i], Ab[i], 1.0e-14); }
+  auto invU = inv(U, backend);
+  EXPECT_LT(relative_residual(A, dot(invU, b), b), 1.0e-10);
+  for (uint32_t i = 0; i < A.nnz; i++) { A.values(i) *= 2.0; }
+  for (uint32_t i = 0; i < U.nnz; i++) { U.values(i) *= 2.0; }
+  invU.update(U);
+  EXPECT_LT(relative_residual(A, dot(invU, b), b), 1.0e-10);
+}
+
+TEST(SparseDirect, UpperTriangle) {
+  using enum SparseFactorizationBackend;
+  for (auto backend : {EIGEN_SPARSE_LU, EIGEN_SIMPLICIAL_LLT, EIGEN_SIMPLICIAL_LDLT}) { check_upper(backend); }
+#ifdef FEMTO_ENABLE_MKL
+  for (auto backend : {MKL_PARDISO_LU, MKL_PARDISO_LLT, MKL_PARDISO_LDLT}) { check_upper(backend); }
+#endif
+#ifdef FEMTO_ENABLE_PASTIX
+  for (auto backend : {PASTIX_LU, PASTIX_LLT, PASTIX_LDLT}) { check_upper(backend); }
+#endif
 }
 
 TEST(SparseDirect, EigenSparseLU) { check_backend(SparseFactorizationBackend::EIGEN_SPARSE_LU, false); }

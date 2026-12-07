@@ -10,7 +10,7 @@ namespace impl {
 
 #define INSTANTIATE(TF, TOP, UF, UOP) \
   template void element_matrices_into<Family::TF, DerivedQuantity::TOP, Family::UF, DerivedQuantity::UOP, nd::view<const double, 5>>( \
-    ElementMatrices<memory::space::cpu> &, FunctionSpace, const nd::view<const double, 5> &, FunctionSpace, const Domain<> &, const DomainType, const bool);
+    ElementMatrices<memory::space::cpu> &, FunctionSpace, const nd::view<const double, 5> &, FunctionSpace, const Domain<> &, const DomainType, const bool, const bool);
 
 INSTANTIATE(H1, VALUE, H1, VALUE)
 INSTANTIATE(H1, VALUE, H1, GRAD)

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 // NVIDIA cuDSS backend: factorizes and solves on the GPU. This is the
@@ -70,7 +71,7 @@ struct cudss_impl final : public sparse_factorization::impl {
     check(cudssMatrixCreateCsr(&A_desc, int64_t(A.nrows), int64_t(A.ncols), int64_t(A.nnz),
                                A.row_ptr.data(), nullptr, A.col_ind.data(), A.values.data(),
                                CUDSS_R_32I, CUDSS_R_32I, CUDSS_R_64F,
-                               matrix_type(), CUDSS_MVIEW_FULL, CUDSS_BASE_ZERO),
+                               matrix_type(), (A.storage == Storage::Upper) ? CUDSS_MVIEW_UPPER : CUDSS_MVIEW_FULL, CUDSS_BASE_ZERO),
           "cudssMatrixCreateCsr");
   }
 
@@ -80,7 +81,8 @@ struct cudss_impl final : public sparse_factorization::impl {
   }
 
   void factorize_gpu(const sparse_matrix<memory::space::gpu> & A_in, bool analyze) override {
-    A = A_in;
+    // the symmetric variants read an upper triangle as it is, LU needs it all
+    A = (A_in.storage == Storage::Upper && matrix_type() == CUDSS_MTYPE_GENERAL) ? expand(A_in) : A_in;
     n = uint32_t(A.nrows);
     describe();
     // the analysis and factorization phases take no right-hand side, but the

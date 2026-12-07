@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #include "linear_algebra/sparse_matrix.hpp"
@@ -8,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <algorithm>
+#include <numeric>
 
 #include "femto/assert.hpp"
 #include "femto/threadpool.hpp"
@@ -181,6 +183,8 @@ sparse_matrix<> import_matrix_market<memory::space::cpu>(std::string filename) {
 template <>
 void export_matrix_market<memory::space::cpu>(const sparse_matrix<> & A, std::string filename) {
 
+  if (A.storage == Storage::Upper) { return export_matrix_market<memory::space::cpu>(expand(A), filename); }
+
   std::ofstream outfile(filename);
   
   // for now, we're just assuming all matrices are real, general
@@ -248,6 +252,21 @@ void sparse_matrix_slice<>::operator=(std::function< double(int, int) > func) {
 template <>
 void sparse_matrix<>::operator=(const sparse_matrix_slice<> & slice) {
 
+  // a symmetric slice (rows == cols) of an upper triangle is the upper
+  // triangle of the submatrix; any other slice needs the entries below
+  storage = Storage::Full;
+  if (slice.spmat->storage == Storage::Upper) {
+    std::vector<int> rows_sorted = slice.rows;
+    std::sort(rows_sorted.begin(), rows_sorted.end());
+    if (rows_sorted != slice.cols || rows_sorted != slice.rows) {
+      sparse_matrix<> full = expand(*slice.spmat);
+      *this = sparse_matrix_slice<>{&full, slice.rows, slice.cols};
+      return;
+    }
+    symmetry = slice.spmat->symmetry;
+    storage = Storage::Upper;
+  }
+
   nrows = (slice.rows.size() == 0) ? slice.spmat->nrows : slice.rows.size();
   ncols = (slice.cols.size() == 0) ? slice.spmat->ncols : slice.cols.size();
 
@@ -314,7 +333,11 @@ sparse_matrix<>::sparse_matrix(const sparse_matrix_slice<> & slice) {
 }
 
 
-sparse_matrix<> triu(const sparse_matrix<> & A) {
+sparse_matrix<> triu(const sparse_matrix<> & A_in) {
+
+  // the result stores (and is) the triangle alone, Storage::Full
+  if (A_in.storage == Storage::Upper) { sparse_matrix<> U = A_in; U.storage = Storage::Full; U.symmetry = Symmetry::Unsymmetric; return U; }
+  const sparse_matrix<> & A = A_in;
 
   sparse_matrix<> output;
   output.nrows = A.nrows;
@@ -357,7 +380,10 @@ sparse_matrix<> triu(const sparse_matrix<> & A) {
 
 }
 
-sparse_matrix<> tril(const sparse_matrix<> & A) {
+sparse_matrix<> tril(const sparse_matrix<> & A_in) {
+
+  if (A_in.storage == Storage::Upper) { return tril(expand(A_in)); }
+  const sparse_matrix<> & A = A_in;
 
   sparse_matrix<> output;
   output.nrows = A.nrows;
@@ -399,6 +425,47 @@ sparse_matrix<> tril(const sparse_matrix<> & A) {
 
   return output;
 
+}
+
+sparse_matrix<> expand(const sparse_matrix<> & A) {
+  if (A.storage == Storage::Full) { return A; }
+
+  // row i of the full matrix: the transposed entries (j, i), j < i, in the
+  // order of j, then row i of the triangle
+  std::vector<int> below(A.nrows + 1, 0);
+  for (int i = 0; i < A.nrows; i++) {
+    for (int p = A.row_ptr[i]; p < A.row_ptr[i + 1]; p++) {
+      if (A.col_ind[p] != i) { below[A.col_ind[p]]++; }
+    }
+  }
+
+  sparse_matrix<> F;
+  F.nrows = A.nrows;
+  F.ncols = A.ncols;
+  F.nnz = A.nnz + std::accumulate(below.begin(), below.end(), size_t(0));
+  F.row_ptr.resize(A.nrows + 1);
+  F.row_ptr[0] = 0;
+  for (int i = 0; i < A.nrows; i++) { F.row_ptr[i + 1] = F.row_ptr[i] + below[i] + (A.row_ptr[i + 1] - A.row_ptr[i]); }
+  F.col_ind.resize(F.nnz);
+  F.values.resize(F.nnz);
+  F.symmetry = A.symmetry;
+  F.definiteness = A.definiteness;
+
+  std::vector<int> next(A.nrows);
+  for (int i = 0; i < A.nrows; i++) { next[i] = F.row_ptr[i]; }
+  for (int i = 0; i < A.nrows; i++) {
+    int k = F.row_ptr[i] + below[i];
+    for (int p = A.row_ptr[i]; p < A.row_ptr[i + 1]; p++) {
+      int j = A.col_ind[p];
+      F.col_ind[k] = j;
+      F.values[k++] = A.values[p];
+      if (j != i) {
+        F.col_ind[next[j]] = i;
+        F.values[next[j]++] = A.values[p];
+      }
+    }
+  }
+  return F;
 }
 
 }

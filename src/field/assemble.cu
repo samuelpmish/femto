@@ -20,7 +20,9 @@ __global__ void max_row_length_kernel(nd::view<const int, 1, memory::space::gpu>
 __global__ void assemble_kernel(nd::view<double, 1, memory::space::gpu> values,
                                 nd::view<const int, 1, memory::space::gpu> row_ptr,
                                 nd::view<const int, 1, memory::space::gpu> col_ind,
+                                bool upper_rows,
                                 nd::view<const double, 3, memory::space::gpu> K,
+                                bool upper_blocks,
                                 nd::view<const uint32_t, 2, memory::space::gpu> trial_ids,
                                 nd::view<const uint32_t, 1, memory::space::gpu> lut_offsets,
                                 nd::view<const uint32_t, 1, memory::space::gpu> lut_ids,
@@ -56,8 +58,8 @@ __global__ void assemble_kernel(nd::view<double, 1, memory::space::gpu> values,
     cols = shr_cols;
   }
 
-  assemble_row<memory::space::gpu>(row, lane, g, mask, acc, cols, n, K, trial_ids, lut_offsets, lut_ids,
-                                   test_components, trial_components);
+  assemble_row<memory::space::gpu>(row, lane, g, mask, acc, cols, n, upper_rows ? int(row) : 0, K, upper_blocks, trial_ids,
+                                   lut_offsets, lut_ids, test_components, trial_components);
 
   if (staged) {
     for (int i = lane; i < n; i += g) { values[begin + i] += acc[i]; }
@@ -114,7 +116,8 @@ void assemble(sparse_matrix<memory::space::gpu> & A, const ElementMatrices<memor
 
     uint32_t grid_size = (num_rows + groups_per_block - 1) / groups_per_block;
     uint32_t shmem = staged ? groups_per_block * bytes_per_group : 0;
-    impl::assemble_kernel<<<grid_size, groups_per_block * g, shmem>>>(A.values, A.row_ptr, A.col_ind, K, trial_ids, lut.offsets, lut.ids,
+    impl::assemble_kernel<<<grid_size, groups_per_block * g, shmem>>>(A.values, A.row_ptr, A.col_ind, A.storage == Storage::Upper,
+                                                                     K, em.upper, trial_ids, lut.offsets, lut.ids,
                                                                      num_rows, em.test_space.components, em.trial_space.components,
                                                                      g, max_row_length[0], staged);
     CUDA_CHECK(cudaGetLastError());

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #include <cmath>
@@ -75,6 +76,31 @@ static void check_host(SparseFactorizationBackend backend, bool symmetric) {
   invA.update(A);
   vector y = dot(invA, b);
   EXPECT_LT(relative_residual(A, y, b), 1.0e-10);
+}
+
+// the symmetric model matrix stored as its upper triangle (Storage::Upper):
+// cuDSS solves it like the full one (LU expanding it first), and dot(A, x)
+// multiplies like it
+static void check_upper(SparseFactorizationBackend backend) {
+  sparse_matrix<> A = model_matrix(20, false);
+  sparse_matrix<> U = triu(A);
+  U.storage = Storage::Upper;
+  U.symmetry = A.symmetry;
+  U.definiteness = A.definiteness;
+  sparse_matrix<GPU> U_gpu = U;
+  vector b = ones(int(A.nrows));
+  gpu_vector b_gpu = b;
+  vector Ub = dot(U_gpu, b_gpu);
+  vector Ab = A(b), Ux = Ub;
+  for (uint32_t i = 0; i < b.size(); i++) { EXPECT_NEAR(Ux[i], Ab[i], 1.0e-14); }
+  auto invU = inv(U_gpu, backend);
+  vector x = dot(invU, b_gpu);
+  EXPECT_LT(relative_residual(A, x, b), 1.0e-10);
+}
+
+TEST(SparseDirectCuDSS, UpperTriangle) {
+  using enum SparseFactorizationBackend;
+  for (auto backend : {CUDSS_LU, CUDSS_LLT, CUDSS_LDLT}) { check_upper(backend); }
 }
 
 TEST(SparseDirectCuDSS, DeviceLU) { check_device(SparseFactorizationBackend::CUDSS_LU, false); }

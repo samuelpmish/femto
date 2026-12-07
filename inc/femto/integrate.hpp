@@ -10,6 +10,7 @@
 #include "femto/type_traits.hpp"
 
 #include "misc/for_constexpr.hpp"
+#include "misc/macros.hpp"
 
 namespace femto {
 
@@ -57,7 +58,9 @@ return_type integrate_stdfunction(std::function< return_type(vec3) > integrand, 
 // (ci, cj) component block of test node I against trial node J on element e
 // (component-major, pair-minor, so consecutive threads store consecutive
 // values), in the physical (reoriented) basis, and test_ids[g](e, I) /
-// trial_ids[g](e, J) record each element's dof node ids
+// trial_ids[g](e, J) record each element's dof node ids.  A symmetric matrix
+// (`upper`) keeps only its node blocks I <= J, each whole, at
+// K[g](e, ci * NC + cj, upper_index(I, J, NN)); block (J, I) is the transpose
 template < memory::space mem_space >
 struct ElementMatrices {
   GeometryData< nd::array<double, 3, mem_space> > K;
@@ -65,13 +68,19 @@ struct ElementMatrices {
   GeometryData< nd::array<uint32_t, 2, mem_space> > trial_ids;
   FunctionSpace test_space;
   FunctionSpace trial_space;
+  bool upper = false;
 };
+
+// position of node block (I, J), I <= J, among the NN (NN + 1) / 2 upper
+// blocks of an element matrix, row by row
+HOSTDEV constexpr uint32_t upper_index(uint32_t I, uint32_t J, uint32_t NN) { return I * (2 * NN - I + 1) / 2 + J - I; }
 
 // adds the element matrices into A without atomics, in a fixed order (by
 // geometry, then by element), so the result is bitwise reproducible.  Each
 // test dof's rows are gathered from Domain::get()'s dof -> element table, so A
 // must have the pattern of blank_sparse_matrix(em.test_space, em.trial_space,
-// domain); it is given that pattern if it has none yet
+// domain), or its upper triangle for Storage::Upper; it is given that pattern
+// if it has none yet
 template < memory::space mem_space >
 void assemble(sparse_matrix<mem_space> & A, const ElementMatrices<mem_space> & em, const Domain<mem_space> & domain);
 
@@ -159,7 +168,10 @@ namespace impl {
 // TangentAction.  Storage is reused when the sizes match.  Defined in
 // femto/impl/integrate_spmat.hpp (cpu) and .cuh (gpu); the library
 // instantiates the dense forms, femto/tangent_action.hpp makes the definitions
-// visible for tangent actions
+// visible for tangent actions.  `symmetric` forms only the pairs I <= J of
+// each element matrix (same space and operator on both sides, and a symmetric
+// tangent), and mirrors them to the full matrix, unless `upper` keeps just
+// those upper node blocks (see ElementMatrices)
 template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op, typename tangent_t >
 void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
                            FunctionSpace phi,
@@ -167,7 +179,8 @@ void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
                            FunctionSpace psi,
                            const Domain<> & domain,
                            const DomainType type,
-                           const bool symmetric);
+                           const bool symmetric,
+                           const bool upper);
 
 #ifdef NDARRAY_ENABLE_CUDA
 template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op, typename tangent_t >
@@ -177,7 +190,8 @@ void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
                            FunctionSpace psi,
                            const Domain<memory::space::gpu> & domain,
                            const DomainType type,
-                           const bool symmetric);
+                           const bool symmetric,
+                           const bool upper);
 #endif
 
 // the tangent of a sparse matrix integrand, as element_matrices_into() takes
@@ -216,17 +230,23 @@ std::function< void(femto::sparse_matrix<mem_space>&) > integrate_weighted_integ
     // a matrix declared symmetric (A.symmetry, set before integrating into
     // it) forms only half of each element matrix: that takes the same basis
     // function and operator on both sides (checked) and a symmetric tangent,
-    // C(q, ci, k, cj, m) == C(q, cj, m, ci, k) (promised, not checked)
+    // C(q, ci, k, cj, m) == C(q, cj, m, ci, k) (promised, not checked).  An
+    // empty one then stores only its upper triangle (Storage::Upper), one
+    // with a full pattern already (e.g. shared with other, unsymmetric terms)
+    // keeps it
     const bool symmetric = (A.symmetry != Symmetry::Unsymmetric);
     FEMTO_ASSERT(!symmetric || (test_dq == trial_dq && test_f == trial_f && phi == psi),
                  "a matrix declared symmetric needs the same basis function and operator on both sides");
+    FEMTO_ASSERT(symmetric || A.storage == Storage::Full, "only a matrix declared symmetric can store its upper triangle alone");
+    if (symmetric && A.nnz == 0) { A.storage = Storage::Upper; }
+    const bool upper = (A.storage == Storage::Upper);
     // ponytail: one scratch per thread and memory space, reused by every
     // integrate() so a refill does not allocate (and zero) the element
     // matrices again; it stays allocated at the size of the largest matrix
     // integrated.  If that footprint matters, integrate the elements in
     // chunks and assemble each chunk before the next
     static thread_local ElementMatrices<mem_space> em;
-    element_matrices_into<test_f, test_dq, trial_f, trial_dq>(em, phi, tangent, psi, domain, type, symmetric);
+    element_matrices_into<test_f, test_dq, trial_f, trial_dq>(em, phi, tangent, psi, domain, type, symmetric, upper);
     assemble(A, em, domain);
   };
 }
@@ -316,15 +336,17 @@ auto integrate(const integrand_t & integrand, const DomainWithType<memory::space
 
 // like the sparse matrix form of integrate(), but returns the element
 // matrices instead of assembling them: see ElementMatrices for the layout,
-// and assemble() for turning them into a sparse matrix
+// and assemble() for turning them into a sparse matrix.  `symmetric` and
+// `upper` are as for impl::element_matrices_into
 template < DerivedQuantity test_dq, Family test_f, typename T2, DerivedQuantity trial_dq, Family trial_f, memory::space mem_space >
 ElementMatrices<mem_space> element_integrate(
   const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, T2, BasisFunctionOp<trial_dq, trial_f> > & integrand,
   const DomainWithType<mem_space> & d,
-  const bool symmetric = false) {
+  const bool symmetric = false,
+  const bool upper = false) {
   ElementMatrices<mem_space> em;
   impl::element_matrices_into< test_f, test_dq, trial_f, trial_dq >(em, integrand.test.function.space, impl::tangent_of(integrand, d.domain.geometry_dimension),
-                                                                     integrand.trial.function.space, d.domain, d.type, symmetric);
+                                                                     integrand.trial.function.space, d.domain, d.type, symmetric, upper);
   return em;
 }
 
