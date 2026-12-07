@@ -12,20 +12,24 @@
 // stages, per element:
 //   - the dof ids and the reorientation codes of vector-valued bases
 //     (each element's own indices() / reorient()),
-//   - C(q), pulled back to the parent element on spatial domains
+//   - the tangent C(q), read from the stored array or rebuilt from a tangent
+//     action applied to unit inputs (so it never exists in global memory),
+//     pulled back to the parent element on spatial domains
 //     (C -> testA . C . trialA^T, from the inverse jacobians stored on the
 //     Domain) and multiplied by the quadrature weight,
 //   - the reoriented test shape functions phi_I(q),
 //   - DB_J(q) = C(q) . psi_J(q), so each (I, J) pair is a dot product per
-//     quadrature point rather than a matrix sandwich (when it does not fit in
-//     shared memory, pairs contract C directly against a staged psi_J(q)).
-// Then one thread per (I, J) pair and BT x BU block of components accumulates
-// that block in registers and stores it, pair-minor, so consecutive threads
-// store consecutive doubles.  See hidden/sparse_matrix_experiments.md (§17,
-// §18) for the measurements behind this layout.
+//     quadrature point rather than a matrix sandwich.  DB is staged for a
+//     tile of JT trial nodes at a time, as many as fit in shared memory.
+// Then one thread per (I, J) pair of the tile and BT x BU block of components
+// accumulates that block in registers and stores it, pair-minor, so
+// consecutive threads store consecutive doubles.  See
+// hidden/sparse_matrix_experiments.md (§17, §18) for the measurements behind
+// this layout.
 
-#include "common.hpp"
-#include "test_shape_functions.hpp"
+#include "femto/impl/common.hpp"
+#include "femto/impl/tangent.hpp"
+#include "femto/impl/test_shape_functions.hpp"
 
 #include "femto/assert.hpp"
 #include "femto/domain.hpp"
@@ -131,14 +135,18 @@ template < Geometry geom,
            DerivedQuantity trial_op,
            uint32_t NCt_c,
            uint32_t NCu_c,
-           bool spatial >
+           bool spatial,
+           typename tangent_t >
 __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
   nd::view<double, 3, memory::space::gpu> K_e,
   nd::view<uint32_t, 2, memory::space::gpu> test_ids_out,
   nd::view<uint32_t, 2, memory::space::gpu> trial_ids_out,
   FiniteElement<geom, test_family> test_el,
   FiniteElement<geom, trial_family> trial_el,
-  nd::view<const double, 5, memory::space::gpu> qdata,
+  tangent_t tangent,
+  uint32_t NCt_rt,
+  uint32_t NCu_rt,
+  uint32_t qoffset,
   GeometryInfo test_offsets,
   GeometryInfo trial_offsets,
   nd::view<const Connection, 2, memory::space::gpu> connectivity,
@@ -149,20 +157,20 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
   nd::view<const double, 3, memory::space::gpu> dxi_dX_q,
   nd::view<const double, 1, memory::space::gpu> det_dX_dxi_q,
   uint32_t qpts_per_element,
-  bool stage_tables,
-  bool stage_DB) {
+  uint32_t JT,
+  bool stage_tables) {
 
   constexpr uint32_t gdim = dimension(geom);
   constexpr uint32_t tq = qshape(test_family, test_op, gdim);
   constexpr uint32_t uq = qshape(trial_family, trial_op, gdim);
+  constexpr bool dense = tangent_traits<tangent_t, tq, uq>::dense;
 
   // component counts: compile-time (and the register block) for the common
-  // cases, read from qdata (with a 1 x 1 register block) when NC*_c is 0
+  // cases, runtime (with a 1 x 1 register block) when NC*_c is 0
   constexpr uint32_t BT = NCt_c ? NCt_c : 1;
   constexpr uint32_t BU = NCu_c ? NCu_c : 1;
-  const uint32_t NCt = NCt_c ? NCt_c : qdata.shape[1];
-  const uint32_t NCu = NCu_c ? NCu_c : qdata.shape[3];
-  const uint32_t block_size = NCt * NCu * tq * uq;
+  const uint32_t NCt = NCt_c ? NCt_c : NCt_rt;
+  const uint32_t NCu = NCu_c ? NCu_c : NCu_rt;
 
   uint32_t shmem_offset = 0;
   extern __shared__ char shmem[];
@@ -185,8 +193,8 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
   nd::view<int8_t, 2> shr_trial_transform((int8_t *)(shmem + shmem_offset), {elem_per_block, NNu});
   shmem_offset += round_up_to_multiple_of_128(shr_trial_transform.size() * sizeof(int8_t));
 
-  // weighted, pulled-back qdata: {elem, qpt, (ci, k, cj, m)}
-  nd::view<double, 3> shr_C((double *)(shmem + shmem_offset), {elem_per_block, qpts_per_element, block_size});
+  // the tangent, weighted and pulled back: {elem, qpt, (ci, k, cj, m)}
+  nd::view<double, 3> shr_C((double *)(shmem + shmem_offset), {elem_per_block, qpts_per_element, NCt * NCu * tq * uq});
   shmem_offset += round_up_to_multiple_of_128(shr_C.size() * sizeof(double));
 
   // per-element reoriented test shapes {elem, qpt, I, k}, shared with the
@@ -200,21 +208,10 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
     shmem_offset += round_up_to_multiple_of_128(shr_test_phi.size() * sizeof(double));
   }
 
-  // DB_J(q) = C(q) . psi_J(q): {elem, qpt, J, (cj * NCt + ci) * tq + k}.  When
-  // the launcher could not fit this buffer (stage_DB false), the pair loop
-  // contracts shr_C directly, reading psi from shr_trial_psi
-  nd::view<double, 4> shr_DB, shr_trial_psi;
-  if (stage_DB) {
-    shr_DB = nd::view<double, 4>((double *)(shmem + shmem_offset), {elem_per_block, qpts_per_element, NNu, NCt * NCu * tq});
-    shmem_offset += round_up_to_multiple_of_128(shr_DB.size() * sizeof(double));
-  } else if (!stage_tables) {
-    // read from the global tables
-  } else if (same_tables) {
-    shr_trial_psi = shr_test_phi;
-  } else {
-    shr_trial_psi = nd::view<double, 4>((double *)(shmem + shmem_offset), {elem_per_block, qpts_per_element, NNu, uq});
-    shmem_offset += round_up_to_multiple_of_128(shr_trial_psi.size() * sizeof(double));
-  }
+  // DB_J(q) = C(q) . psi_J(q) for a tile of JT trial nodes:
+  // {elem, qpt, J - j0, (cj * NCt + ci) * tq + k}
+  nd::view<double, 4> shr_DB((double *)(shmem + shmem_offset), {elem_per_block, qpts_per_element, JT, NCt * NCu * tq});
+  shmem_offset += round_up_to_multiple_of_128(shr_DB.size() * sizeof(double));
 
   const uint32_t num_elements = elements.shape[0];
   const uint32_t first_elem = blockIdx.x * elem_per_block;
@@ -253,9 +250,7 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
 
   auto trial_shape = [&](uint32_t l, uint32_t q, uint32_t J) {
     vec<uq> psi;
-    if (stage_tables && !stage_DB) {
-      for (uint32_t m = 0; m < uq; m++) { psi[m] = shr_trial_psi(l, q, J, m); }
-    } else if (stage_tables && same_tables) {
+    if (stage_tables && same_tables) {
       for (uint32_t m = 0; m < uq; m++) { psi[m] = shr_test_phi(l, q, J, m); }
     } else {
       psi = reoriented_shape<trial_family, uq>(trial_table, q, J, shr_trial_transform(l, J));
@@ -263,7 +258,19 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
     return psi;
   };
 
-  // stage the reoriented test shapes and the weighted, pulled-back qdata
+  // the inverse jacobian at a quadrature point of this geometry, when the
+  // pull-back needs more than its determinant
+  auto inverse_jacobian = [&](uint32_t qid) {
+    mat<gdim, gdim> dxi_dX{};
+    if constexpr (needs_inverse_jacobian<test_family, test_op, trial_family, trial_op>()) {
+      for (uint32_t i = 0; i < gdim; i++) {
+        for (uint32_t j = 0; j < gdim; j++) { dxi_dX(i, j) = dxi_dX_q(qid, i, j); }
+      }
+    }
+    return dxi_dX;
+  };
+
+  // stage the reoriented test shapes, then the weighted, pulled-back tangent
   for (uint32_t idx = block_tid; stage_tables && idx < elem_per_block * qpts_per_element * NNt; idx += block_stride) {
     uint32_t I = idx % NNt;
     uint32_t q = (idx / NNt) % qpts_per_element;
@@ -273,58 +280,89 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
     for (uint32_t k = 0; k < tq; k++) { shr_test_phi(l, q, I, k) = phi[k]; }
   }
 
-  if (stage_tables && !stage_DB && !same_tables) {
-    for (uint32_t idx = block_tid; idx < elem_per_block * qpts_per_element * NNu; idx += block_stride) {
-      uint32_t J = idx % NNu;
-      uint32_t q = (idx / NNu) % qpts_per_element;
-      uint32_t l = idx / (NNu * qpts_per_element);
-      if (first_elem + l >= num_elements) { continue; }
-      vec<uq> psi = reoriented_shape<trial_family, uq>(trial_table, q, J, shr_trial_transform(l, J));
-      for (uint32_t m = 0; m < uq; m++) { shr_trial_psi(l, q, J, m) = psi[m]; }
-    }
-  }
-
-  for (uint32_t idx = block_tid; idx < elem_per_block * qpts_per_element * NCt * NCu; idx += block_stride) {
-    uint32_t cj = idx % NCu;
-    uint32_t ci = (idx / NCu) % NCt;
-    uint32_t q = (idx / (NCt * NCu)) % qpts_per_element;
-    uint32_t l = idx / (NCt * NCu * qpts_per_element);
-    if (first_elem + l >= num_elements) { continue; }
-    uint32_t qid = (first_elem + l) * qpts_per_element + q;
-
-    mat<tq, uq> C;
-    for (uint32_t k = 0; k < tq; k++) {
-      for (uint32_t m = 0; m < uq; m++) { C(k, m) = qdata(qid, ci, k, cj, m); }
-    }
+  // weight and pull back one (ci, cj) block of the tangent into shr_C
+  auto stage_C = [&](uint32_t l, uint32_t q, uint32_t qid, uint32_t ci, uint32_t cj, mat<tq, uq> C) {
     if constexpr (spatial) {
-      mat<gdim, gdim> dxi_dX{};
-      if constexpr (needs_inverse_jacobian<test_family, test_op, trial_family, trial_op>()) {
-        for (uint32_t i = 0; i < gdim; i++) {
-          for (uint32_t j = 0; j < gdim; j++) { dxi_dX(i, j) = dxi_dX_q(qid, i, j); }
-        }
-      }
-      C = pull_back<test_family, test_op, trial_family, trial_op>(C, dxi_dX, det_dX_dxi_q(qid));
+      C = pull_back<test_family, test_op, trial_family, trial_op>(C, inverse_jacobian(qid), det_dX_dxi_q(qid));
     }
     double w = integration_weight<geom>(q, weights);
     double * dst = &shr_C(l, q, (ci * NCu + cj) * tq * uq);
     for (uint32_t k = 0; k < tq; k++) {
       for (uint32_t m = 0; m < uq; m++) { dst[k * uq + m] = C(k, m) * w; }
     }
+  };
+
+  if constexpr (dense) {
+    // read each (ci, cj) block from the stored tangent
+    for (uint32_t idx = block_tid; idx < elem_per_block * qpts_per_element * NCt * NCu; idx += block_stride) {
+      uint32_t cj = idx % NCu;
+      uint32_t ci = (idx / NCu) % NCt;
+      uint32_t q = (idx / (NCt * NCu)) % qpts_per_element;
+      uint32_t l = idx / (NCt * NCu * qpts_per_element);
+      if (first_elem + l >= num_elements) { continue; }
+      uint32_t qid = (first_elem + l) * qpts_per_element + q;
+      mat<tq, uq> C;
+      for (uint32_t k = 0; k < tq; k++) {
+        for (uint32_t m = 0; m < uq; m++) { C(k, m) = tangent(qoffset + qid, ci, k, cj, m); }
+      }
+      stage_C(l, q, qid, ci, cj, C);
+    }
+  } else {
+    // rebuild the tangent from its action on the NCu x uq unit inputs: per
+    // quadrature point that is NCu * uq evaluations however many trial
+    // functions the element has.  Each one writes a raw column of C, and a
+    // second pass weights and pulls back each (ci, cj) block in place
+    for (uint32_t idx = block_tid; idx < elem_per_block * qpts_per_element * NCu * uq; idx += block_stride) {
+      uint32_t m = idx % uq;
+      uint32_t cj = (idx / uq) % NCu;
+      uint32_t q = (idx / (uq * NCu)) % qpts_per_element;
+      uint32_t l = idx / (uq * NCu * qpts_per_element);
+      if (first_elem + l >= num_elements) { continue; }
+      uint32_t qid = (first_elem + l) * qpts_per_element + q;
+      vec<uq> unit{};
+      unit[m] = 1.0;
+      vec<tq> column[NCt_c];
+      apply_column<tq, uq>(tangent, qoffset + qid, cj, unit, column);
+      for (uint32_t ci = 0; ci < NCt_c; ci++) {
+        double * dst = &shr_C(l, q, (ci * NCu + cj) * tq * uq);
+        for (uint32_t k = 0; k < tq; k++) { dst[k * uq + m] = column[ci][k]; }
+      }
+    }
+    __syncthreads();
+
+    for (uint32_t idx = block_tid; idx < elem_per_block * qpts_per_element * NCt * NCu; idx += block_stride) {
+      uint32_t cj = idx % NCu;
+      uint32_t ci = (idx / NCu) % NCt;
+      uint32_t q = (idx / (NCt * NCu)) % qpts_per_element;
+      uint32_t l = idx / (NCt * NCu * qpts_per_element);
+      if (first_elem + l >= num_elements) { continue; }
+      uint32_t qid = (first_elem + l) * qpts_per_element + q;
+      const double * src = &shr_C(l, q, (ci * NCu + cj) * tq * uq);
+      mat<tq, uq> C;
+      for (uint32_t k = 0; k < tq; k++) {
+        for (uint32_t m = 0; m < uq; m++) { C(k, m) = src[k * uq + m]; }
+      }
+      stage_C(l, q, qid, ci, cj, C);
+    }
   }
   __syncthreads();
 
-  // DB_J(q) = C(q) . psi_J(q), once per (J, q) instead of once per pair
-  if (stage_DB) {
-    for (uint32_t idx = block_tid; idx < elem_per_block * qpts_per_element * NNu; idx += block_stride) {
-      uint32_t J = idx % NNu;
-      uint32_t q = (idx / NNu) % qpts_per_element;
-      uint32_t l = idx / (NNu * qpts_per_element);
+  const uint32_t blocks_u = NCu / BU;
+  for (uint32_t j0 = 0; j0 < NNu; j0 += JT) {
+    const uint32_t nj = min(JT, NNu - j0);
+
+    // DB_J(q) = C(q) . psi_J(q), once per (J, q) instead of once per pair
+    for (uint32_t idx = block_tid; idx < elem_per_block * qpts_per_element * nj; idx += block_stride) {
+      uint32_t jj = idx % nj;
+      uint32_t q = (idx / nj) % qpts_per_element;
+      uint32_t l = idx / (nj * qpts_per_element);
       if (first_elem + l >= num_elements) { continue; }
-      vec<uq> psi = trial_shape(l, q, J);
+      vec<uq> psi = trial_shape(l, q, j0 + jj);
+
       for (uint32_t ci = 0; ci < NCt; ci++) {
         for (uint32_t cj = 0; cj < NCu; cj++) {
           const double * Cq = &shr_C(l, q, (ci * NCu + cj) * tq * uq);
-          double * db = &shr_DB(l, q, J, (cj * NCt + ci) * tq);
+          double * db = &shr_DB(l, q, jj, (cj * NCt + ci) * tq);
           for (uint32_t k = 0; k < tq; k++) {
             double s = 0.0;
             for (uint32_t m = 0; m < uq; m++) { s += Cq[k * uq + m] * psi[m]; }
@@ -333,32 +371,29 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
         }
       }
     }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  // one (I, J) pair and BT x BU component block per thread, pair-minor
-  const uint32_t pairs_per_element = NNt * NNu;
-  const uint32_t blocks_u = NCu / BU;
-  const uint32_t items_per_element = pairs_per_element * (NCt / BT) * blocks_u;
-  for (uint32_t idx = block_tid; idx < elem_per_block * items_per_element; idx += block_stride) {
-    uint32_t l = idx / items_per_element;
-    uint32_t pair = idx % pairs_per_element;
-    uint32_t cb = (idx % items_per_element) / pairs_per_element;
-    uint32_t ci0 = (cb / blocks_u) * BT;
-    uint32_t cj0 = (cb % blocks_u) * BU;
-    uint32_t I = pair / NNu;
-    uint32_t J = pair % NNu;
-    if (first_elem + l >= num_elements) { continue; }
+    // one (I, J) pair of the tile and BT x BU component block per thread, pair-minor
+    const uint32_t pairs = NNt * nj;
+    const uint32_t items_per_element = pairs * (NCt / BT) * blocks_u;
+    for (uint32_t idx = block_tid; idx < elem_per_block * items_per_element; idx += block_stride) {
+      uint32_t l = idx / items_per_element;
+      uint32_t pair = idx % pairs;
+      uint32_t cb = (idx % items_per_element) / pairs;
+      uint32_t ci0 = (cb / blocks_u) * BT;
+      uint32_t cj0 = (cb % blocks_u) * BU;
+      uint32_t I = pair / nj;
+      uint32_t jj = pair % nj;
+      if (first_elem + l >= num_elements) { continue; }
 
-    double A[BT][BU];
-    for (uint32_t a = 0; a < BT; a++) {
-      for (uint32_t b = 0; b < BU; b++) { A[a][b] = 0.0; }
-    }
+      double A[BT][BU];
+      for (uint32_t a = 0; a < BT; a++) {
+        for (uint32_t b = 0; b < BU; b++) { A[a][b] = 0.0; }
+      }
 
-    if (stage_DB) {
       for (uint32_t q = 0; q < qpts_per_element; q++) {
         vec<tq> phi = test_shape(l, q, I);
-        const double * db = &shr_DB(l, q, J, 0);
+        const double * db = &shr_DB(l, q, jj, 0);
         for (uint32_t a = 0; a < BT; a++) {
           for (uint32_t b = 0; b < BU; b++) {
             const double * db_ij = &db[((cj0 + b) * NCt + ci0 + a) * tq];
@@ -368,36 +403,23 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
           }
         }
       }
-    } else {
-      for (uint32_t q = 0; q < qpts_per_element; q++) {
-        vec<tq> phi = test_shape(l, q, I);
-        vec<uq> psi = trial_shape(l, q, J);
-        for (uint32_t a = 0; a < BT; a++) {
-          for (uint32_t b = 0; b < BU; b++) {
-            const double * Cq = &shr_C(l, q, ((ci0 + a) * NCu + cj0 + b) * tq * uq);
-            double s = 0.0;
-            for (uint32_t k = 0; k < tq; k++) {
-              for (uint32_t m = 0; m < uq; m++) { s += phi[k] * Cq[k * uq + m] * psi[m]; }
-            }
-            A[a][b] += s;
-          }
+
+      for (uint32_t a = 0; a < BT; a++) {
+        for (uint32_t b = 0; b < BU; b++) {
+          K_e(first_elem + l, (ci0 + a) * NCu + cj0 + b, I * NNu + j0 + jj) = A[a][b];
         }
       }
     }
-
-    for (uint32_t a = 0; a < BT; a++) {
-      for (uint32_t b = 0; b < BU; b++) {
-        K_e(first_elem + l, (ci0 + a) * NCu + cj0 + b, pair) = A[a][b];
-      }
-    }
+    __syncthreads();
   }
 }
 
-template < Geometry geom, Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op >
+template < Geometry geom, Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op, typename tangent_t >
 void launch_element_matrix_kernel(nd::view<double, 3, memory::space::gpu> K_e,
                                   nd::view<uint32_t, 2, memory::space::gpu> test_ids_out,
                                   nd::view<uint32_t, 2, memory::space::gpu> trial_ids_out,
-                                  nd::view<const double, 5, memory::space::gpu> qdata,
+                                  const tangent_t & tangent,
+                                  uint32_t qoffset,
                                   FunctionSpace test_space,
                                   FunctionSpace trial_space,
                                   GeometryInfo test_offsets,
@@ -412,6 +434,7 @@ void launch_element_matrix_kernel(nd::view<double, 3, memory::space::gpu> K_e,
   constexpr uint32_t gdim = dimension(geom);
   constexpr uint32_t tq = qshape(test_family, test_op, gdim);
   constexpr uint32_t uq = qshape(trial_family, trial_op, gdim);
+  using traits = tangent_traits<tangent_t, tq, uq>;
 
   uint32_t num_elements = elements.size();
   uint32_t NCt = test_space.components;
@@ -436,24 +459,24 @@ void launch_element_matrix_kernel(nd::view<double, 3, memory::space::gpu> K_e,
   uint32_t NNt = test_el.num_nodes();
   uint32_t NNu = trial_el.num_nodes();
 
-  // compile-time component counts (the register block is the whole NC x NC
-  // block) for scalar forms and vector H1 (elasticity), runtime ones with one
-  // component pair per thread otherwise
   auto run = [&](auto NCt_c, auto NCu_c, auto spatial_c) {
     constexpr uint32_t BT = decltype(NCt_c)::value ? decltype(NCt_c)::value : 1;
     constexpr uint32_t BU = decltype(NCu_c)::value ? decltype(NCu_c)::value : 1;
     constexpr bool spatial_ = decltype(spatial_c)::value;
 
-    uint32_t items_per_element = NNt * NNu * (NCt / BT) * (NCu / BU);
-    uint32_t bx = std::max({std::min(items_per_element, 128u), qpts_per_element, NNt, NNu});
-    uint32_t elem_per_block = std::clamp(512u / bx, 1u, std::min(32u, num_elements));
+    auto kernel = element_matrix_kernel<geom, test_family, test_op, trial_family, trial_op, decltype(NCt_c)::value, decltype(NCu_c)::value, spatial_, tangent_t>;
+    cudaFuncAttributes attr;
+    CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+    int device, max_shmem_i;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&max_shmem_i, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    const uint32_t max_shmem = max_shmem_i;
 
-    // when the buffers cannot fit in shared memory even at one element per
-    // block, the DB buffer is dropped first (the pair loop contracts shr_C
-    // directly; e.g. p2 hex elasticity, where it would be 27q x 27J x 27),
-    // then the per-element shape tables (e.g. p3 Nedelec hexes)
+    uint32_t JT = NNu;
     bool stage_tables = true;
-    bool stage_DB = true;
+    auto bx = [&]() { return std::max({std::min(NNt * JT * (NCt / BT) * (NCu / BU), 128u), qpts_per_element, NNt, NNu}); };
+    uint32_t elem_per_block = std::clamp(512u / bx(), 1u, std::min(32u, num_elements));
+
     auto shmem_size = [&]() {
       uint32_t size = 0;
       size += round_up_to_multiple_of_128(elem_per_block * connectivity.shape[1] * sizeof(Connection));
@@ -463,49 +486,49 @@ void launch_element_matrix_kernel(nd::view<double, 3, memory::space::gpu> K_e,
       if (stage_tables) {
         size += round_up_to_multiple_of_128(elem_per_block * qpts_per_element * NNt * tq * sizeof(double));
       }
-      if (stage_DB) {
-        size += round_up_to_multiple_of_128(elem_per_block * qpts_per_element * NNu * NCt * NCu * tq * sizeof(double));
-      } else if (stage_tables && !same_tables) {
-        size += round_up_to_multiple_of_128(elem_per_block * qpts_per_element * NNu * uq * sizeof(double));
-      }
+      size += round_up_to_multiple_of_128(elem_per_block * qpts_per_element * JT * NCt * NCu * tq * sizeof(double));
       return size;
     };
 
-    auto kernel = element_matrix_kernel<geom, test_family, test_op, trial_family, trial_op, decltype(NCt_c)::value, decltype(NCu_c)::value, spatial_>;
-    cudaFuncAttributes attr;
-    CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
-    int device, max_shmem;
-    CUDA_CHECK(cudaGetDevice(&device));
-    CUDA_CHECK(cudaDeviceGetAttribute(&max_shmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-    elem_per_block = std::min(elem_per_block, std::max(1u, uint32_t(attr.maxThreadsPerBlock) / bx));
-    // keep a block's share small enough for at least four resident blocks
-    while (elem_per_block > 1 && shmem_size() * 4 > uint32_t(max_shmem)) { elem_per_block--; }
-    if (shmem_size() > uint32_t(max_shmem)) { stage_DB = false; }
-    if (shmem_size() > uint32_t(max_shmem)) { stage_tables = false; }
-    while (elem_per_block > 1 && shmem_size() * 4 > uint32_t(max_shmem)) { elem_per_block--; }
-    FEMTO_ASSERT(shmem_size() <= uint32_t(max_shmem), "element matrix kernel exceeds available shared memory");
+    // fewer elements per block until four blocks fit on an SM, then fewer
+    // trial nodes per DB tile until two do, and as a last resort (huge
+    // elements) read the shape functions from global memory
+    elem_per_block = std::min(elem_per_block, std::max(1u, uint32_t(attr.maxThreadsPerBlock) / bx()));
+    while (elem_per_block > 1 && shmem_size() * 4 > max_shmem) { elem_per_block--; }
+    while (JT > 1 && shmem_size() * 2 > max_shmem) { JT = (JT + 1) / 2; }
+    if (shmem_size() > max_shmem) { stage_tables = false; }
+    while (JT > 1 && shmem_size() > max_shmem) { JT = (JT + 1) / 2; }
+    FEMTO_ASSERT(shmem_size() <= max_shmem, "element matrix kernel exceeds available shared memory");
+    elem_per_block = std::min(elem_per_block, std::max(1u, uint32_t(attr.maxThreadsPerBlock) / bx()));
     if (shmem_size() > 48 * 1024) {
       CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(shmem_size())));
     }
     uint32_t grid_size = (num_elements + elem_per_block - 1) / elem_per_block;
 
-    kernel<<<grid_size, dim3{bx, 1, elem_per_block}, shmem_size()>>>(
-        K_e, test_ids_out, trial_ids_out, test_el, trial_el, qdata, test_offsets, trial_offsets, connectivity, elements,
-        test_table, trial_table_view, weights_device, dxi_dX, det_dX_dxi, qpts_per_element, stage_tables, stage_DB);
+    kernel<<<grid_size, dim3{bx(), 1, elem_per_block}, shmem_size()>>>(
+        K_e, test_ids_out, trial_ids_out, test_el, trial_el, tangent, NCt, NCu, qoffset, test_offsets, trial_offsets,
+        connectivity, elements, test_table, trial_table_view, weights_device, dxi_dX, det_dX_dxi, qpts_per_element, JT, stage_tables);
     CUDA_CHECK(cudaGetLastError());
   };
 
+  // compile-time component counts (the register block is the whole NC x NC
+  // block) for tangent actions, scalar forms and vector H1 (elasticity), and
+  // runtime ones with one component pair per thread otherwise
   auto dispatch = [&](auto spatial_c) {
     using any = std::integral_constant<uint32_t, 0>;
     using one = std::integral_constant<uint32_t, 1>;
     using two = std::integral_constant<uint32_t, 2>;
     using three = std::integral_constant<uint32_t, 3>;
-    if (NCt == 1 && NCu == 1) { return run(one{}, one{}, spatial_c); }
-    if constexpr (test_family == Family::H1 && trial_family == Family::H1) {
-      if (NCt == 2 && NCu == 2) { return run(two{}, two{}, spatial_c); }
-      if (NCt == 3 && NCu == 3) { return run(three{}, three{}, spatial_c); }
+    if constexpr (!traits::dense) {
+      run(std::integral_constant<uint32_t, traits::test_components>{}, std::integral_constant<uint32_t, traits::trial_components>{}, spatial_c);
+    } else {
+      if (NCt == 1 && NCu == 1) { return run(one{}, one{}, spatial_c); }
+      if constexpr (test_family == Family::H1 && trial_family == Family::H1) {
+        if (NCt == 2 && NCu == 2) { return run(two{}, two{}, spatial_c); }
+        if (NCt == 3 && NCu == 3) { return run(three{}, three{}, spatial_c); }
+      }
+      run(any{}, any{}, spatial_c);
     }
-    run(any{}, any{}, spatial_c);
   };
   if (spatial) { dispatch(std::true_type{}); } else { dispatch(std::false_type{}); }
 
@@ -515,10 +538,10 @@ void launch_element_matrix_kernel(nd::view<double, 3, memory::space::gpu> K_e,
 
 } // namespace spmat_cuda
 
-template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op >
+template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op, typename tangent_t >
 void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
                            FunctionSpace phi,
-                           const nd::view<const double, 5, memory::space::gpu> qdata,
+                           const tangent_t & tangent,
                            FunctionSpace psi,
                            const Domain<memory::space::gpu> & domain,
                            const DomainType type) {
@@ -547,25 +570,34 @@ void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
     nd::view<const int, 1, memory::space::gpu> elements = domain.active_elements[geom];
     uint32_t ne = elements.size();
     if (domain_gdim == dimension(geom) && ne > 0) {
-      FiniteElement<geom, test_family> test_el{phi.degree};
-      FiniteElement<geom, trial_family> trial_el{psi.degree};
-      out.K[geom].resize({ne, phi.components * psi.components, test_el.num_nodes() * trial_el.num_nodes()});
-      out.test_ids[geom].resize({ne, test_el.num_nodes()});
-      out.trial_ids[geom].resize({ne, trial_el.num_nodes()});
-
+      constexpr uint32_t tq = qshape(test_family, test_op, dimension(geom));
+      constexpr uint32_t uq = qshape(trial_family, trial_op, dimension(geom));
+      using traits = tangent_traits<tangent_t, tq, uq>;
       uint32_t nq = domain.num_qpts[geom];
-      nd::view<const double, 5, memory::space::gpu> geom_qdata{&qdata(qoffset, 0, 0, 0, 0), {nq, qdata.shape[1], qdata.shape[2], qdata.shape[3], qdata.shape[4]}};
-      nd::view<const double, 3, memory::space::gpu> geom_dxi_dX;
-      nd::view<const double, 1, memory::space::gpu> geom_det;
-      if (spatial) {
-        FEMTO_ASSERT(domain.dxi_dX.shape[0] >= qoffset + nq, "domain is missing its precomputed jacobian inverses");
-        geom_dxi_dX = nd::view<const double, 3, memory::space::gpu>{&domain.dxi_dX(qoffset, 0, 0), {nq, domain.dxi_dX.shape[1], domain.dxi_dX.shape[2]}};
-        geom_det = nd::view<const double, 1, memory::space::gpu>{&domain.det_dX_dxi(qoffset), {nq}};
-      }
+      if constexpr (traits::compatible) {
+        FEMTO_ASSERT(traits::dense || (traits::test_components == phi.components && traits::trial_components == psi.components),
+                     "tangent action's input / output types do not match the basis functions' components");
 
-      spmat_cuda::launch_element_matrix_kernel<geom, test_family, test_op, trial_family, trial_op>(
-        out.K[geom], out.test_ids[geom], out.trial_ids[geom], geom_qdata, phi, psi, test_offsets, trial_offsets,
-        domain.mesh[geom], elements, domain.rule[geom].points, domain.rule[geom].weights, geom_dxi_dX, geom_det, spatial);
+        FiniteElement<geom, test_family> test_el{phi.degree};
+        FiniteElement<geom, trial_family> trial_el{psi.degree};
+        out.K[geom].resize({ne, phi.components * psi.components, test_el.num_nodes() * trial_el.num_nodes()});
+        out.test_ids[geom].resize({ne, test_el.num_nodes()});
+        out.trial_ids[geom].resize({ne, trial_el.num_nodes()});
+
+        nd::view<const double, 3, memory::space::gpu> geom_dxi_dX;
+        nd::view<const double, 1, memory::space::gpu> geom_det;
+        if (spatial) {
+          FEMTO_ASSERT(domain.dxi_dX.shape[0] >= qoffset + nq, "domain is missing its precomputed jacobian inverses");
+          geom_dxi_dX = nd::view<const double, 3, memory::space::gpu>{&domain.dxi_dX(qoffset, 0, 0), {nq, domain.dxi_dX.shape[1], domain.dxi_dX.shape[2]}};
+          geom_det = nd::view<const double, 1, memory::space::gpu>{&domain.det_dX_dxi(qoffset), {nq}};
+        }
+
+        spmat_cuda::launch_element_matrix_kernel<geom, test_family, test_op, trial_family, trial_op>(
+          out.K[geom], out.test_ids[geom], out.trial_ids[geom], tangent, qoffset, phi, psi, test_offsets, trial_offsets,
+          domain.mesh[geom], elements, domain.rule[geom].points, domain.rule[geom].weights, geom_dxi_dX, geom_det, spatial);
+      } else {
+        FEMTO_ERROR("tangent action's input / output types do not fit this element geometry");
+      }
 
       qoffset += nq;
     }

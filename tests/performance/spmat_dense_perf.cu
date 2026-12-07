@@ -15,6 +15,8 @@
 #include "femto/field.hpp"
 #include "femto/domain.hpp"
 #include "femto/piola_transformations.hpp"
+#include "femto/tangent_action.hpp"
+#include "materials/neohookean.hpp"
 #include "linear_algebra/sparse_matrix.hpp"
 #include "forall.hpp"
 #include "fm/types/vec.hpp"
@@ -66,6 +68,25 @@ struct MassJacV {
     out = dot(dxi_dX, transpose(dxi_dX)) * det(dX_dxi);
   }
 };
+
+struct NeoHookeanJacV {
+  NeoHookeanModel model;
+  __host__ __device__ void operator()(mat<dim,dim> du_dX, mat<dim,dim,mat<dim,dim>> & out) const { out = model.jac(du_dX); }
+};
+struct NeoHookeanTangent {
+  NeoHookeanModel model;
+  nd::view<const NeoHookeanModel::Linearization, 1, memory::space::gpu> lin;
+  __host__ __device__ mat3 operator()(uint32_t q, mat3 dF) const { return model.action(lin[q], dF); }
+};
+__global__ void linearize_kernel(NeoHookeanModel model, nd::view<const double, 3, memory::space::gpu> g,
+                                 nd::view<NeoHookeanModel::Linearization, 1, memory::space::gpu> lin) {
+  uint32_t q = blockIdx.x * blockDim.x + threadIdx.x;
+  if (q < lin.shape[0]) {
+    mat3 G;
+    for (uint32_t i = 0; i < 3; i++) for (uint32_t j = 0; j < 3; j++) G(i, j) = g(q, i, j);
+    lin[q] = model.linearize(G);
+  }
+}
 
 template < typename callable >
 static double bench(callable && f, int reps) {
@@ -166,6 +187,32 @@ int main(int argc, char * argv[]) {
     nd::array<double, 3, gpu> g = evaluate(grad(u), dwt);
     nd::array<double, 5, gpu> C; forall(ElasticityJacV{}, g, dX_dxi_q, C);
     run_pair<Family::H1>(label.c_str(), dot(grad(psi), C, grad(phi)), dwt, nelem, nodes, 3, reps);
+  } else if (prob == "neohookean") {
+    // the stiffness from the stored dP/dF (81 values per point) against the
+    // tangent action (10), on a spatial domain
+    Field u = create_field<Family::H1>(mesh, uint32_t(order), dim);
+    BasisFunction phi(u);
+    DomainWithType<gpu> spatial(domain);
+    nd::array<double, 3, gpu> g = evaluate(grad(u), spatial);
+    NeoHookeanModel model{1.0, 1.0};
+    nd::array<double, 5, gpu> C; forall(NeoHookeanJacV{model}, g, C);
+    nd::array<NeoHookeanModel::Linearization, 1, gpu> lin({g.shape[0]});
+    linearize_kernel<<<(g.shape[0] + 255) / 256, 256>>>(model, g, lin);
+    NeoHookeanTangent tangent{model, lin};
+
+    sparse_matrix<gpu> K_dense = integrate(dot(grad(phi), C, grad(phi)), spatial);
+    sparse_matrix<gpu> K_action = integrate(dot(grad(phi), tangent_action(tangent), grad(phi)), spatial);
+    double t_dense = bench([&]() { K_dense = integrate(dot(grad(phi), C, grad(phi)), spatial); }, reps);
+    double t_action = bench([&]() { K_action = integrate(dot(grad(phi), tangent_action(tangent), grad(phi)), spatial); }, reps);
+    ElementMatrices<gpu> em;
+    nd::view<const double, 5, gpu> C5{C.data(), C.shape};
+    double e_dense = bench([&]() { femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::SPATIAL); }, reps);
+    auto ta = tangent_action(tangent);
+    double e_action = bench([&]() { femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, ta, phi.space, domain, DomainType::SPATIAL); }, reps);
+    sparse_matrix<> Kd = K_dense, Ka = K_action;
+    printf("RESULT,%s,dense_ms,%.4f,action_ms,%.4f,dense_element_ms,%.4f,action_element_ms,%.4f,dense_qdata_GB,%.3f,action_qdata_GB,%.3f,rel_err,%.2e\n",
+           label.c_str(), t_dense, t_action, e_dense, e_action, double(C.size()) * 8e-9, double(lin.size()) * sizeof(NeoHookeanModel::Linearization) * 1e-9,
+           relative_error(Kd.values, Ka.values));
   } else {
     Field u = create_field<Family::Hcurl>(mesh, uint32_t(order), ncomp);
     BasisFunction psi(u), phi(u);

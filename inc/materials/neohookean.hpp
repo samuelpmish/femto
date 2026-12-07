@@ -28,6 +28,24 @@ struct NeoHookeanModel {
     return lambda * ddot(invFT, ddu_dX) * invFT + (mu - lambda * log(J)) * dot(invFT, dot(transpose(ddu_dX), invFT)) + mu * ddu_dX;
   }
 
+  // what jvp() needs at a point, without F: 10 values where jac() stores 81,
+  // for integrating the stiffness from tangent_action(...) (femto/field.hpp)
+  struct Linearization {
+    mat3 invFT;
+    double logJ;
+  };
+
+  __host__ __device__ Linearization linearize(mat3 du_dX) const {
+    mat3 F = Identity<dim>() + du_dX;
+    return {transpose(inv(F)), log(det(F))};
+  }
+
+  // returns dP, the same as jvp(du_dX, ddu_dX) for lin = linearize(du_dX)
+  __host__ __device__ mat3 action(const Linearization & lin, mat3 ddu_dX) const {
+    const mat3 & invFT = lin.invFT;
+    return lambda * ddot(invFT, ddu_dX) * invFT + (mu - lambda * lin.logJ) * dot(invFT, dot(transpose(ddu_dX), invFT)) + mu * ddu_dX;
+  }
+
   // returns dO/dF
   __host__ __device__ auto vjp(mat3 du_dX, mat3 dO_dP) const {
     mat3 F = Identity<dim>() + du_dX;

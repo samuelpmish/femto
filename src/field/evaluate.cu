@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-#include "common.hpp"
+#include "femto/impl/common.hpp"
 
 #include "femto/domain.hpp"
 #include "femto/assert.hpp"

@@ -2,15 +2,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-#include "integrate_spmat.cuh"
+#include "femto/impl/integrate_spmat.cuh"
 
 namespace femto {
 
 namespace impl {
 
 #define INSTANTIATE(TF, TOP, UF, UOP) \
-  template void element_matrices_into<Family::TF, DerivedQuantity::TOP, Family::UF, DerivedQuantity::UOP>( \
-    ElementMatrices<memory::space::gpu> &, FunctionSpace, const nd::view<const double, 5, memory::space::gpu>, FunctionSpace, const Domain<memory::space::gpu> &, const DomainType);
+  template void element_matrices_into<Family::TF, DerivedQuantity::TOP, Family::UF, DerivedQuantity::UOP, nd::view<const double, 5, memory::space::gpu>>( \
+    ElementMatrices<memory::space::gpu> &, FunctionSpace, const nd::view<const double, 5, memory::space::gpu> &, FunctionSpace, const Domain<memory::space::gpu> &, const DomainType);
 
 INSTANTIATE(H1, VALUE, H1, VALUE)
 INSTANTIATE(H1, VALUE, H1, GRAD)

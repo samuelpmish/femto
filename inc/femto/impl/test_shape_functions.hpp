@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -12,7 +13,7 @@
 // components) table into an O(qpts x p) one -- the difference between 221 KB
 // and 448 bytes for a cubic Hcurl hexahedron.
 
-#include "common.hpp"
+#include "femto/impl/common.hpp"
 
 #include <type_traits>
 

@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
 
 #include <functional>
+#include <type_traits>
 
 #include "containers/ndarray.hpp"
 #include "femto/finite_element.hpp"
@@ -290,11 +292,45 @@ BasisFunctionOp<DerivedQuantity::VALUE_AVERAGE, f> average(const BasisFunction<f
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// for integrating sparse matrices (e.g. mass, stiffness)
+// The linearization of a q-function, for integrating sparse matrices, given by
+// its action instead of a stored tangent array.  `action` is a trivially
+// copyable functor (callable on the device, for gpu domains) with
+//
+//   out_t operator()(uint32_t q, in_t dU) const
+//
+// returning the flux produced by the derivative dU of a trial function at
+// quadrature point q (numbered like evaluate()'s output).  in_t and out_t are
+// shaped like evaluate()'s output: double, vec<n>, or mat<components, n>, e.g.
+// mat<3,3> -> mat<3,3> for elasticity, so dP = action(q, dF).  On a spatial
+// domain dU and out are physical quantities; on an isoparametric one they are
+// parent-element quantities, and the action carries the geometric factors.
+//
+//   K = integrate(dot(grad(psi), tangent_action(f), grad(phi)), domain);
+//
+// replaces K = integrate(dot(grad(psi), C, grad(phi)), domain), where C holds
+// every component of the tangent at every quadrature point: f holds only what
+// it needs to evaluate the action (e.g. F^-T, lambda, mu, log J for a
+// neo-Hookean material), so this saves the memory and bandwidth of C.  Gpu
+// kernels for f's type are compiled in the caller's translation unit, which
+// must include femto/tangent_action.hpp.
+template < typename F >
+struct TangentAction { F action; };
+
+template < typename F >
+TangentAction<F> tangent_action(const F & action) { return {action}; }
+
+template < typename T >
+struct is_a_tangent_action : std::false_type {};
+
+template < typename F >
+struct is_a_tangent_action< TangentAction<F> > : std::true_type {};
+
+// for integrating sparse matrices (e.g. mass, stiffness); a tangent action is
+// held by value (it is usually a temporary), quadrature data by reference
 template < typename T1, typename T2, typename T3 >
 struct WeightedIntegrand {
   const T1 test;
-  const T2 & qdata; 
+  std::conditional_t< is_a_tangent_action<T2>::value, const T2, const T2 & > qdata;
   const T3 trial;
 };
 
@@ -348,6 +384,13 @@ auto dot(const test_t & psi, const nd::array<T,n,mem_space> & data, const trial_
   auto test = as_op(phi);
   auto trial = as_op(psi);
   return WeightedIntegrand< decltype(test), nd::array<T,n,mem_space>, decltype(trial) >{test, data, trial};
+}
+
+template < typename test_t, typename F, typename trial_t >
+auto dot(const test_t & psi, const TangentAction<F> & tangent, const trial_t & phi) {
+  auto test = as_op(phi);
+  auto trial = as_op(psi);
+  return WeightedIntegrand< decltype(test), TangentAction<F>, decltype(trial) >{test, tangent, trial};
 }
 
 ////////////////////////////////////////////////////////////////////////////////
