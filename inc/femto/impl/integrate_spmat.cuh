@@ -21,9 +21,9 @@
 //   - DB_J(q) = C(q) . psi_J(q), so each (I, J) pair is a dot product per
 //     quadrature point rather than a matrix sandwich.  DB is staged for a
 //     tile of JT trial nodes at a time, as many as fit in shared memory.
-// Then one thread per (I, J) pair of the tile and BT x BU block of components
-// accumulates that block in registers and stores it, pair-minor, so
-// consecutive threads store consecutive doubles.  See
+// Then each thread accumulates RI test nodes against one trial node of the
+// tile, for a BT x BU block of components, in registers, and stores them
+// pair-minor, so consecutive threads store consecutive doubles.  See
 // hidden/sparse_matrix_experiments.md (§17, §18) for the measurements behind
 // this layout.
 
@@ -373,8 +373,14 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
     }
     __syncthreads();
 
-    // one (I, J) pair of the tile and BT x BU component block per thread, pair-minor
-    const uint32_t pairs = NNt * nj;
+    // RI test nodes against one trial node (and BT x BU component block) per
+    // thread, so each staged DB value is loaded once per quadrature point and
+    // used RI times.  The pair loop is bound by shared memory bandwidth, so
+    // scalar forms take RI = 2; vector H1 already reuses phi over its 3 x 3
+    // block, and 2 x 9 accumulators cost more in registers than they save
+    constexpr uint32_t RI = (BT * BU == 1) ? 2 : 1;
+    const uint32_t row_blocks = (NNt + RI - 1) / RI;
+    const uint32_t pairs = row_blocks * nj;
     const uint32_t items_per_element = pairs * (NCt / BT) * blocks_u;
     for (uint32_t idx = block_tid; idx < elem_per_block * items_per_element; idx += block_stride) {
       uint32_t l = idx / items_per_element;
@@ -382,31 +388,39 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
       uint32_t cb = (idx % items_per_element) / pairs;
       uint32_t ci0 = (cb / blocks_u) * BT;
       uint32_t cj0 = (cb % blocks_u) * BU;
-      uint32_t I = pair / nj;
+      uint32_t I0 = (pair / nj) * RI;
       uint32_t jj = pair % nj;
       if (first_elem + l >= num_elements) { continue; }
 
-      double A[BT][BU];
-      for (uint32_t a = 0; a < BT; a++) {
-        for (uint32_t b = 0; b < BU; b++) { A[a][b] = 0.0; }
+      double A[RI][BT][BU];
+      for (uint32_t r = 0; r < RI; r++) {
+        for (uint32_t a = 0; a < BT; a++) {
+          for (uint32_t b = 0; b < BU; b++) { A[r][a][b] = 0.0; }
+        }
       }
 
       for (uint32_t q = 0; q < qpts_per_element; q++) {
-        vec<tq> phi = test_shape(l, q, I);
         const double * db = &shr_DB(l, q, jj, 0);
+        vec<tq> phi[RI];
+        for (uint32_t r = 0; r < RI; r++) { phi[r] = test_shape(l, q, min(I0 + r, NNt - 1)); }
         for (uint32_t a = 0; a < BT; a++) {
           for (uint32_t b = 0; b < BU; b++) {
             const double * db_ij = &db[((cj0 + b) * NCt + ci0 + a) * tq];
-            double s = 0.0;
-            for (uint32_t k = 0; k < tq; k++) { s += phi[k] * db_ij[k]; }
-            A[a][b] += s;
+            for (uint32_t k = 0; k < tq; k++) {
+              double d = db_ij[k];
+              for (uint32_t r = 0; r < RI; r++) { A[r][a][b] += phi[r][k] * d; }
+            }
           }
         }
       }
 
-      for (uint32_t a = 0; a < BT; a++) {
-        for (uint32_t b = 0; b < BU; b++) {
-          K_e(first_elem + l, (ci0 + a) * NCu + cj0 + b, I * NNu + j0 + jj) = A[a][b];
+      for (uint32_t r = 0; r < RI; r++) {
+        if (I0 + r < NNt) {
+          for (uint32_t a = 0; a < BT; a++) {
+            for (uint32_t b = 0; b < BU; b++) {
+              K_e(first_elem + l, (ci0 + a) * NCu + cj0 + b, (I0 + r) * NNu + j0 + jj) = A[r][a][b];
+            }
+          }
         }
       }
     }
