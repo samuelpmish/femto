@@ -2,16 +2,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-// CSR scatter vs element-matrix store: the library's CUDA sparse matrix
-// kernel against the library's element_integrate() (integrate_spmat_deterministic.cuh),
-// which writes K(e, ci*NC+cj, I*NN+J) instead of searching the CSR row and
-// accumulating with atomics.  Same problems and meshes as ../fem_shootout's
+// the two passes of the library's sparse matrix integrate(): element_integrate()
+// (integrate_spmat.cuh), which writes K(e, ci*NC+cj, I*NN+J), and assemble()
+// (assemble.cu), timed separately and together (csr_ms = integrate()).  Same problems and meshes as ../fem_shootout's
 // bench_femto:
 //
 //   ./tests/cuda_spmat_dense_perf <mesh.msh> <poisson|elasticity|magnetostatics> <order> [reps]
 //
-// Reports both times, verifies K_e by assembling it on the host into the CSR
-// pattern, and prints the element-matrix array size.
+// Reports the times, checks assemble(element_integrate()) against integrate(),
+// and prints the element-matrix array size.
 #include "femto/mesh.hpp"
 #include "femto/field.hpp"
 #include "femto/domain.hpp"
@@ -72,7 +71,10 @@ template < typename callable >
 static double bench(callable && f, int reps) {
   cudaEvent_t start, stop;
   cudaEventCreate(&start); cudaEventCreate(&stop);
-  f(); cudaDeviceSynchronize();
+  // warm up for ~1 s first: these kernels are fast enough that the GPU clock
+  // ramp otherwise dominates (the same launch measured 11.8 ms cold, 6.8 warm)
+  auto t0 = std::chrono::steady_clock::now();
+  do { f(); cudaDeviceSynchronize(); } while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1));
   double best = 1e30;
   for (int i = 0; i < reps; i++) {
     cudaEventRecord(start); f(); cudaEventRecord(stop); cudaEventSynchronize(stop);
@@ -99,7 +101,7 @@ static void run_pair(const char * label, const WeightedIntegrand<BasisFunctionOp
   nd::view<const double, 5, memory::space::gpu> q5D{integrand.qdata.data(), shape5D};
   ElementMatrices<memory::space::gpu> em = element_integrate(integrand, dwt);
   auto dense = [&]() {
-    femto::impl::element_matrices_into<family, test_dq, family, trial_dq>(phi, q5D, psi, dwt.domain, dwt.type, em.K, em.test_ids, em.trial_ids);
+    femto::impl::element_matrices_into<family, test_dq, family, trial_dq>(em, phi, q5D, psi, dwt.domain, dwt.type);
   };
   double t_dense = bench(dense, reps);
 
@@ -112,8 +114,9 @@ static void run_pair(const char * label, const WeightedIntegrand<BasisFunctionOp
   sparse_matrix<> Ah = A;
   double num = 0.0, den = 0.0;
   for (size_t k = 0; k < Kh.nnz; k++) { double d = Ah.values[k] - Kh.values[k]; num += d * d; den += Kh.values[k] * Kh.values[k]; }
+  const Geometry geom = (dwt.domain.mesh[Geometry::Tetrahedron].shape[0] > 0) ? Geometry::Tetrahedron : Geometry::Hexahedron;
   // compulsory traffic: K_e + id stores, qdata + connectivity reads
-  double write_bytes = double(em.K.size()) * 8.0 + 2.0 * double(nelem) * nodes * 4.0;
+  double write_bytes = double(em.K[geom].size()) * 8.0 + 2.0 * double(nelem) * nodes * 4.0;
   const bool tets = dwt.domain.mesh[Geometry::Tetrahedron].shape[0] > 0;
   uint32_t conn_row = tets ? dwt.domain.mesh[Geometry::Tetrahedron].shape[1]
                            : dwt.domain.mesh[Geometry::Hexahedron].shape[1];
@@ -121,7 +124,7 @@ static void run_pair(const char * label, const WeightedIntegrand<BasisFunctionOp
                     + double(nelem) * conn_row * sizeof(Connection);
   double total_bytes = write_bytes + read_bytes;
   printf("RESULT,%s,csr_ms,%.4f,dense_ms,%.4f,assemble_ms,%.4f,two_pass_vs_csr,%.3f,K_e_GB,%.3f,write_GBps,%.1f,total_GBps,%.1f,rel_err,%.2e,nnz,%zu\n",
-         label, t_csr, t_dense, t_assemble, t_csr / (t_dense + t_assemble), double(em.K.size()) * 8.0e-9,
+         label, t_csr, t_dense, t_assemble, t_csr / (t_dense + t_assemble), double(em.K[geom].size()) * 8.0e-9,
          write_bytes / (t_dense * 1e-3) * 1e-9, total_bytes / (t_dense * 1e-3) * 1e-9,
          std::sqrt(num / den), size_t(Kh.nnz));
 }

@@ -103,31 +103,19 @@ typename Residual<f, mem_space>::writer integrate_weighted_integrand(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op >
-std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix(FunctionSpace phi, const nd::view<const double, 5> f, FunctionSpace psi, const Domain<> &domain, const DomainType type);
-
-#ifdef NDARRAY_ENABLE_CUDA
-template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op >
-std::function< void(femto::sparse_matrix<memory::space::gpu>&) > integrate_sparse_matrix(
-  FunctionSpace phi,
-  const nd::view<const double, 5, memory::space::gpu> f,
-  FunctionSpace psi,
-  const Domain<memory::space::gpu> &domain,
-  const DomainType type);
-#endif
-
 } // namespace impl
 
-// element stiffness matrices, the product of element_integrate() below:
-// K(e, ci * NC + cj, I * trial_nodes + J) holds the (ci, cj) component block
-// of test node I against trial node J on element e (component-major,
-// pair-minor, so the assembling pass reads contiguous runs), and
-// test_ids/trial_ids record each element's dof node ids for that assembly
+// element matrices, the product of element_integrate() below, one array per
+// geometry of the domain: K[g](e, ci * NCu + cj, I * NNu + J) holds the
+// (ci, cj) component block of test node I against trial node J on element e
+// (component-major, pair-minor, so consecutive threads store consecutive
+// values), in the physical (reoriented) basis, and test_ids[g](e, I) /
+// trial_ids[g](e, J) record each element's dof node ids
 template < memory::space mem_space >
 struct ElementMatrices {
-  nd::array<double, 3, mem_space> K;
-  nd::array<uint32_t, 2, mem_space> test_ids;
-  nd::array<uint32_t, 2, mem_space> trial_ids;
+  GeometryData< nd::array<double, 3, mem_space> > K;
+  GeometryData< nd::array<uint32_t, 2, mem_space> > test_ids;
+  GeometryData< nd::array<uint32_t, 2, mem_space> > trial_ids;
   FunctionSpace test_space;
   FunctionSpace trial_space;
 };
@@ -142,26 +130,45 @@ void assemble(sparse_matrix<mem_space> & A, const ElementMatrices<mem_space> & e
 
 namespace impl {
 
+// fills `out` with the element matrices of the 5D quadrature data
+// qdata(q, ci, k, cj, m), reusing its storage when the sizes match
+template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op >
+void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
+                           FunctionSpace phi,
+                           const nd::view<const double, 5> qdata,
+                           FunctionSpace psi,
+                           const Domain<> & domain,
+                           const DomainType type);
+
 #ifdef NDARRAY_ENABLE_CUDA
 template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op >
-ElementMatrices<memory::space::gpu> element_matrices(
-  FunctionSpace phi,
-  const nd::view<const double, 5, memory::space::gpu> qdata,
-  FunctionSpace psi,
-  const Domain<memory::space::gpu> & domain,
-  const DomainType type);
-
-template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op >
-void element_matrices_into(
-  FunctionSpace phi,
-  const nd::view<const double, 5, memory::space::gpu> qdata,
-  FunctionSpace psi,
-  const Domain<memory::space::gpu> & domain,
-  const DomainType type,
-  nd::view<double, 3, memory::space::gpu> K,
-  nd::view<uint32_t, 2, memory::space::gpu> test_ids,
-  nd::view<uint32_t, 2, memory::space::gpu> trial_ids);
+void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
+                           FunctionSpace phi,
+                           const nd::view<const double, 5, memory::space::gpu> qdata,
+                           FunctionSpace psi,
+                           const Domain<memory::space::gpu> & domain,
+                           const DomainType type);
 #endif
+
+// sparse matrices are element matrices, assembled
+template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op, memory::space mem_space >
+std::function< void(femto::sparse_matrix<mem_space>&) > integrate_sparse_matrix(
+  FunctionSpace phi,
+  const nd::view<const double, 5, mem_space> qdata,
+  FunctionSpace psi,
+  const Domain<mem_space> & domain,
+  const DomainType type) {
+  return [&domain, phi, qdata, psi, type](femto::sparse_matrix<mem_space> & A) {
+    // ponytail: one scratch per thread and memory space, reused by every
+    // integrate() so a refill does not allocate (and zero) the element
+    // matrices again; it stays allocated at the size of the largest matrix
+    // integrated.  If that footprint matters, integrate the elements in
+    // chunks and assemble each chunk before the next
+    static thread_local ElementMatrices<mem_space> em;
+    element_matrices_into<test_family, test_op, trial_family, trial_op>(em, phi, qdata, psi, domain, type);
+    assemble(A, em, domain);
+  };
+}
 
 template < uint32_t n, memory::space mem_space, DerivedQuantity test_dq, Family test_f, DerivedQuantity trial_dq, Family trial_f >
 std::function< void(femto::sparse_matrix<mem_space>&) > integrate_weighted_integrand(
@@ -294,18 +301,19 @@ auto integrate(const integrand_t & integrand, const DomainWithType<memory::space
 
 }
 
+#endif
+
 // like the sparse matrix form of integrate(), but returns the element
-// stiffness matrices instead of scatter-adding into a CSR matrix: no row
-// search, no atomics, bitwise reproducible.  See ElementMatrices for the
-// layout.  Isoparametric domains only, for now.
-template < uint32_t n, DerivedQuantity test_dq, Family test_f, DerivedQuantity trial_dq, Family trial_f >
-ElementMatrices<memory::space::gpu> element_integrate(
-  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, nd::array<double, n, memory::space::gpu>, BasisFunctionOp<trial_dq, trial_f> > & integrand,
-  const DomainWithType<memory::space::gpu> & d) {
+// matrices instead of assembling them: see ElementMatrices for the layout,
+// and assemble() for turning them into a sparse matrix
+template < uint32_t n, memory::space mem_space, DerivedQuantity test_dq, Family test_f, DerivedQuantity trial_dq, Family trial_f >
+ElementMatrices<mem_space> element_integrate(
+  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, nd::array<double, n, mem_space>, BasisFunctionOp<trial_dq, trial_f> > & integrand,
+  const DomainWithType<mem_space> & d) {
 
   FunctionSpace test_space = integrand.test.function.space;
   FunctionSpace trial_space = integrand.trial.function.space;
-  const nd::array<double, n, memory::space::gpu> & qdata = integrand.qdata;
+  const nd::array<double, n, mem_space> & qdata = integrand.qdata;
   uint32_t gdim = d.domain.geometry_dimension;
 
   stack::array<uint32_t, 5> shape5D = {
@@ -316,10 +324,13 @@ ElementMatrices<memory::space::gpu> element_integrate(
 
   FEMTO_ASSERT(compatible_shapes(qdata.shape, shape5D), "incompatible array shapes");
 
-  nd::view<const double, 5, memory::space::gpu> q5D{qdata.data(), shape5D};
-  return impl::element_matrices< test_f, test_dq, trial_f, trial_dq >(test_space, q5D, trial_space, d.domain, d.type);
+  ElementMatrices<mem_space> em;
+  nd::view<const double, 5, mem_space> q5D{qdata.data(), shape5D};
+  impl::element_matrices_into< test_f, test_dq, trial_f, trial_dq >(em, test_space, q5D, trial_space, d.domain, d.type);
+  return em;
 
 }
-#endif
+
+
 
 }

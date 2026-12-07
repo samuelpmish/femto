@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-// assemble(element_integrate(...)) against the CSR integrate(...) of the same
-// integrand, on both devices; the two assemblies sum in the same order, so
-// they must also agree bit for bit
+// element_integrate(...) + assemble(...) on both devices: the cpu and gpu
+// element matrices agree, assembling them reproduces integrate(...), and
+// repeating the gpu assembly reproduces it bit for bit
 #include "common.hpp"
 
 #include <gtest/gtest.h>
@@ -19,11 +19,12 @@ using namespace residual_cuda_tests;
 template < DerivedQuantity dq, Family f >
 BasisFunctionOp<dq, f> op(BasisFunction<f> phi) { return {phi}; }
 
-template < Family f, DerivedQuantity dq >
-void assemble_test(std::string filename, uint32_t p, uint32_t components, uint32_t q) {
+template < Family tf, DerivedQuantity tdq, Family uf, DerivedQuantity udq >
+void assemble_test(std::string filename, uint32_t p, uint32_t test_components, uint32_t trial_components, uint32_t q, DomainType type) {
   if (!cuda_device_available()) { GTEST_SKIP() << "No CUDA-capable device is available"; }
 
-  SCOPED_TRACE(filename + ", p = " + std::to_string(p) + ", components = " + std::to_string(components) + ", q = " + std::to_string(q));
+  SCOPED_TRACE(filename + ", p = " + std::to_string(p) + ", components = " + std::to_string(test_components) + "x" +
+               std::to_string(trial_components) + ", q = " + std::to_string(q) + (type == DomainType::SPATIAL ? ", spatial" : ", isoparametric"));
 
   constexpr memory::space gpu = memory::space::gpu;
   auto mesh_cpu = Mesh<>::load(FEMTO_MESH_DIR + filename);
@@ -32,94 +33,84 @@ void assemble_test(std::string filename, uint32_t p, uint32_t components, uint32
   Domain<gpu> domain_gpu(mesh_gpu, MeshQuadratureRule(q));
 
   uint32_t gdim = mesh_cpu.geometry_dimension;
-  uint32_t qs = qshape(f, dq, gdim);
-  nd::array<double, 5, memory::space::cpu> C_cpu = femto::random<5>({total(domain_cpu.num_qpts), components, qs, components, qs});
+  nd::array<double, 5, memory::space::cpu> C_cpu = femto::random<5>({total(domain_cpu.num_qpts), test_components, qshape(tf, tdq, gdim), trial_components, qshape(uf, udq, gdim)});
   nd::array<double, 5, gpu> C_gpu = nd::copy_to<gpu>(C_cpu);
 
-  BasisFunction<f> phi(p, components);
-  auto phi_op = op<dq>(phi);
+  auto test = op<tdq>(BasisFunction<tf>(p, test_components));
+  auto trial = op<udq>(BasisFunction<uf>(p, trial_components));
 
-  sparse_matrix<> K_cpu = integrate(dot(phi_op, C_cpu, phi_op), isoparametric(domain_cpu));
-  sparse_matrix<gpu> K_gpu = integrate(dot(phi_op, C_gpu, phi_op), isoparametric(domain_gpu));
+  ElementMatrices<memory::space::cpu> em_cpu = element_integrate(WeightedIntegrand<decltype(test), nd::array<double, 5, memory::space::cpu>, decltype(trial)>{test, C_cpu, trial}, DomainWithType<>(type, domain_cpu));
+  ElementMatrices<gpu> em_gpu = element_integrate(WeightedIntegrand<decltype(test), nd::array<double, 5, gpu>, decltype(trial)>{test, C_gpu, trial}, DomainWithType<gpu>(type, domain_gpu));
 
-  ElementMatrices<gpu> em_gpu = element_integrate(dot(phi_op, C_gpu, phi_op), isoparametric(domain_gpu));
-  ElementMatrices<memory::space::cpu> em_cpu{em_gpu.K, em_gpu.test_ids, em_gpu.trial_ids, em_gpu.test_space, em_gpu.trial_space};
+  foreach_geometry([&](auto geom) {
+    if (em_cpu.K[geom].size() > 0) {
+      nd::array<double, 3, memory::space::cpu> K_gpu_h = em_gpu.K[geom];
+      EXPECT_LT(relative_error(em_cpu.K[geom], K_gpu_h), 1.0e-13) << to_string(geom);
+    }
+  });
 
-  sparse_matrix<gpu> A_gpu;
-  assemble(A_gpu, em_gpu, domain_gpu);
   sparse_matrix<> A_cpu;
   assemble(A_cpu, em_cpu, domain_cpu);
-
+  sparse_matrix<gpu> A_gpu;
+  assemble(A_gpu, em_gpu, domain_gpu);
   sparse_matrix<> A_gpu_h = A_gpu;
-  sparse_matrix<> K_gpu_h = K_gpu;
+  EXPECT_LT(relative_error(A_cpu.values, A_gpu_h.values), 1.0e-13);
 
-  EXPECT_LT(relative_error(K_cpu.values, A_cpu.values), 1.0e-13);
-  EXPECT_LT(relative_error(K_gpu_h.values, A_gpu_h.values), 1.0e-13);
+  // integrate() is element_integrate() + assemble()
+  sparse_matrix<> K_cpu = integrate(WeightedIntegrand<decltype(test), nd::array<double, 5, memory::space::cpu>, decltype(trial)>{test, C_cpu, trial}, DomainWithType<>(type, domain_cpu));
+  EXPECT_EQ(relative_error(K_cpu.values, A_cpu.values), 0.0);
 
-  ASSERT_EQ(A_cpu.nnz, A_gpu_h.nnz);
-  uint32_t mismatches = 0;
-  for (uint32_t i = 0; i < A_cpu.nnz; i++) { mismatches += (A_cpu.values[i] != A_gpu_h.values[i]); }
-  EXPECT_EQ(mismatches, 0u);
-
-  // refilling an existing matrix gives the same values again
+  // refilling an existing matrix gives the same values, bit for bit
   assemble(A_gpu, em_gpu, domain_gpu);
   sparse_matrix<> A_gpu_h2 = A_gpu;
-  mismatches = 0;
-  for (uint32_t i = 0; i < A_cpu.nnz; i++) { mismatches += (A_gpu_h2.values[i] != A_gpu_h.values[i]); }
+  uint32_t mismatches = 0;
+  for (uint32_t i = 0; i < A_gpu_h.nnz; i++) { mismatches += (A_gpu_h2.values[i] != A_gpu_h.values[i]); }
   EXPECT_EQ(mismatches, 0u);
 }
 
 constexpr auto H1 = Family::H1;
 constexpr auto Hcurl = Family::Hcurl;
+constexpr auto DG = Family::DG;
 constexpr auto VALUE = DerivedQuantity::VALUE;
 constexpr auto GRAD = DerivedQuantity::GRAD;
 constexpr auto CURL = DerivedQuantity::CURL;
+constexpr auto ISO = DomainType::ISOPARAMETRIC;
+constexpr auto SPATIAL = DomainType::SPATIAL;
 
-TEST(AssembleTest, H1_tris) {
-  for (uint32_t p = 1; p <= 3; p++) {
-    assemble_test<H1, GRAD>("patch_test_tris.json", p, 1, 3);
-    assemble_test<H1, VALUE>("patch_test_tris.json", p, 3, 3);
+TEST(AssembleTest, H1_2D) {
+  for (auto mesh : {"patch_test_tris.json", "patch_test_quads.json", "patch_test_tris_and_quads.json"}) {
+    for (uint32_t p = 1; p <= 3; p++) {
+      assemble_test<H1, GRAD, H1, GRAD>(mesh, p, 1, 1, 3, SPATIAL);
+      assemble_test<H1, GRAD, H1, GRAD>(mesh, p, 2, 2, 2, ISO);
+      assemble_test<H1, VALUE, H1, GRAD>(mesh, p, 1, 2, 3, SPATIAL);
+    }
   }
 }
 
-TEST(AssembleTest, H1_quads) {
-  for (uint32_t p = 1; p <= 3; p++) {
-    assemble_test<H1, GRAD>("patch_test_quads.json", p, 1, 3);
-    assemble_test<H1, GRAD>("patch_test_quads.json", p, 3, 2);
+TEST(AssembleTest, H1_3D) {
+  for (auto mesh : {"patch_test_tets.json", "patch_test_hexes.json", "patch_test_tets_and_hexes.json"}) {
+    for (uint32_t p = 1; p <= 3; p++) {
+      assemble_test<H1, GRAD, H1, GRAD>(mesh, p, 1, 1, 3, ISO);
+      assemble_test<H1, GRAD, H1, GRAD>(mesh, p, 3, 3, 2, SPATIAL);
+    }
   }
 }
 
-TEST(AssembleTest, H1_tets) {
-  for (uint32_t p = 1; p <= 3; p++) {
-    assemble_test<H1, GRAD>("patch_test_tets.json", p, 1, 3);
-    assemble_test<H1, GRAD>("patch_test_tets.json", p, 3, 2);
+TEST(AssembleTest, Hcurl) {
+  for (auto mesh : {"patch_test_tris.json", "patch_test_quads.json", "patch_test_tets.json", "patch_test_hexes.json"}) {
+    for (uint32_t p = 1; p <= 2; p++) {
+      assemble_test<Hcurl, CURL, Hcurl, CURL>(mesh, p, 1, 1, 3, SPATIAL);
+      assemble_test<Hcurl, VALUE, Hcurl, VALUE>(mesh, p, 1, 1, 3, ISO);
+      assemble_test<H1, GRAD, Hcurl, VALUE>(mesh, p, 1, 1, 3, SPATIAL);
+    }
   }
 }
 
-TEST(AssembleTest, H1_hexes) {
-  for (uint32_t p = 1; p <= 3; p++) {
-    assemble_test<H1, GRAD>("patch_test_hexes.json", p, 1, 3);
-    assemble_test<H1, GRAD>("patch_test_hexes.json", p, 3, 2);
-  }
-}
-
-TEST(AssembleTest, Hcurl_tris) {
-  for (uint32_t p = 1; p <= 3; p++) {
-    assemble_test<Hcurl, CURL>("patch_test_tris.json", p, 1, 3);
-    assemble_test<Hcurl, VALUE>("patch_test_tris.json", p, 1, 3);
-  }
-}
-
-TEST(AssembleTest, Hcurl_tets) {
-  for (uint32_t p = 1; p <= 3; p++) {
-    assemble_test<Hcurl, CURL>("patch_test_tets.json", p, 1, 3);
-    assemble_test<Hcurl, VALUE>("patch_test_tets.json", p, 1, 3);
-  }
-}
-
-TEST(AssembleTest, Hcurl_hexes) {
-  for (uint32_t p = 1; p <= 2; p++) {
-    assemble_test<Hcurl, CURL>("patch_test_hexes.json", p, 1, 3);
-    assemble_test<Hcurl, VALUE>("patch_test_hexes.json", p, 1, 3);
+TEST(AssembleTest, DG) {
+  for (auto mesh : {"patch_test_tris.json", "patch_test_hexes.json"}) {
+    for (uint32_t p = 1; p <= 2; p++) {
+      assemble_test<DG, GRAD, DG, GRAD>(mesh, p, 1, 1, 3, SPATIAL);
+      assemble_test<DG, VALUE, H1, VALUE>(mesh, p, 2, 1, 3, SPATIAL);
+    }
   }
 }

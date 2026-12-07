@@ -69,8 +69,7 @@ HOSTDEV void assemble_row(uint32_t row, uint32_t first, uint32_t stride, uint32_
 }
 
 // zeroes A (allocating its pattern if needed), then calls
-// run(num_rows, K_geom, trial_ids_geom, lut) once per geometry, in the order
-// element_matrices() concatenated them
+// run(num_rows, K[geom], trial_ids[geom], lut) once per geometry
 template < memory::space mem, typename callable >
 void assemble_by_geometry(sparse_matrix<mem> & A, const ElementMatrices<mem> & em, const Domain<mem> & domain, const callable & run) {
 
@@ -81,19 +80,14 @@ void assemble_by_geometry(sparse_matrix<mem> & A, const ElementMatrices<mem> & e
   }
 
   uint32_t gdim = domain.geometry_dimension;
-  uint32_t eoffset = 0;
   foreach_geometry([&](auto geom) {
     uint32_t ne = domain.active_elements[geom].size();
     if (gdim == dimension(geom) && ne > 0) {
+      FEMTO_ASSERT(em.K[geom].shape[0] == ne && em.trial_ids[geom].shape[0] == ne, "assemble: element matrices do not match the domain");
       const typename Domain<mem>::AssemblyLUT & lut = domain.get(geom, em.test_space.family, em.test_space.degree);
-      nd::view<const double, 3, mem> K_geom(&em.K(eoffset, 0, 0), {ne, em.K.shape[1], em.K.shape[2]});
-      nd::view<const uint32_t, 2, mem> trial_ids_geom(&em.trial_ids(eoffset, 0), {ne, em.trial_ids.shape[1]});
-      run(uint32_t(lut.offsets.size() - 1) * em.test_space.components, K_geom, trial_ids_geom, lut);
-      eoffset += ne;
+      run(uint32_t(lut.offsets.size() - 1) * em.test_space.components, nd::view<const double, 3, mem>(em.K[geom]), nd::view<const uint32_t, 2, mem>(em.trial_ids[geom]), lut);
     }
   });
-
-  FEMTO_ASSERT(eoffset == em.K.shape[0], "assemble: element matrices do not match the domain");
 }
 
 } // namespace impl

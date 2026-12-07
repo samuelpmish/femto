@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -21,9 +22,9 @@ template < Geometry geom,
            DerivedQuantity test_op, 
            Family trial_family, 
            DerivedQuantity trial_op>
-void batched_integrate_spmat(nd::view<double> values,
-                             nd::view<const int> row_ptr,
-                             nd::view<const int> col_ind,
+void batched_element_matrices(nd::view<double, 3> K_e,
+                             nd::view<uint32_t, 2> test_ids_out,
+                             nd::view<uint32_t, 2> trial_ids_out,
                              nd::view<const double, 5> qdata,
                              FunctionSpace trial_space,
                              FunctionSpace test_space,
@@ -57,9 +58,6 @@ void batched_integrate_spmat(nd::view<double> values,
   uint32_t test_nodes_per_element = test_el.num_nodes();
   uint32_t trial_nodes_per_element = trial_el.num_nodes();
   uint32_t qpts_per_element = impl::qpe<geom>(xi.shape[0]);
-
-  constexpr int nmutex = 1024;
-  std::vector< std::mutex > mutexes(nmutex);
 
   // precalculate test functions for the provided quadrature rule
   auto psi_wt = [&](){
@@ -133,8 +131,6 @@ void batched_integrate_spmat(nd::view<double> values,
 
     nd::array<double, 1, memory::space::cpu> trial_scratch({trial_el.batch_interpolation_scratch_space(xi)});
     nd::array<trial_qtype, 1, memory::space::cpu> hat_f({qpts_per_element});
-    nd::array<uint32_t, 1, memory::space::cpu> test_ids({test_nodes_per_element});
-    nd::array<uint32_t, 1, memory::space::cpu> trial_ids({trial_nodes_per_element});
     nd::array<int8_t, 1, memory::space::cpu> transformation({test_nodes_per_element});
     nd::array<double, 1, memory::space::cpu> r_e({trial_el.num_nodes()});
 
@@ -166,8 +162,8 @@ void batched_integrate_spmat(nd::view<double> values,
         }
       }
 
-      test_el.indices(test_offsets, connectivity(elements(e)).data(), test_ids.data());
-      trial_el.indices(trial_offsets, connectivity(elements(e)).data(), trial_ids.data());
+      test_el.indices(test_offsets, connectivity(elements(e)).data(), &test_ids_out(e, 0));
+      trial_el.indices(trial_offsets, connectivity(elements(e)).data(), &trial_ids_out(e, 0));
 
       if constexpr (is_vector_valued(test_family)) {
         test_el.reorient(TransformationType::TransposePhysicalToParent, &connectivity(elements(e), 0), transformation.data()); 
@@ -178,7 +174,6 @@ void batched_integrate_spmat(nd::view<double> values,
       for (uint32_t i = 0; i < test_components; i++) {
         for (uint32_t j = 0; j < trial_components; j++) {
           for (uint32_t I = 0; I < test_nodes_per_element; I++) {
-            int row_id = test_ids[I] * test_components + i;
 
             for (uint32_t q = 0; q < qpts_per_element; q++) {
               uint32_t qid = qoffset + q;
@@ -223,19 +218,9 @@ void batched_integrate_spmat(nd::view<double> values,
               trial_el.reorient(TransformationType::TransposePhysicalToParent, &connectivity(elements(e), 0), r_e.data()); 
             }
 
-            int row_start = row_ptr[row_id];
-            int row_end = row_ptr[row_id+1];
-            int which = row_id % nmutex;
-            mutexes[which].lock();
             for (uint32_t J = 0; J < trial_nodes_per_element; J++) {
-              int col_id = trial_ids[J] * trial_components + j;
-
-              // find the position of the nonzero entry of this row with the right column
-              int position = std::lower_bound(&col_ind[row_start], &col_ind[row_end], col_id) - &col_ind[0];
-
-              values[position] += r_e(J);
+              K_e(e, i * trial_components + j, I * trial_nodes_per_element + J) = r_e(J);
             }
-            mutexes[which].unlock();
           }
         }
       }
@@ -247,69 +232,49 @@ void batched_integrate_spmat(nd::view<double> values,
 }
 
 template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op >
-std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix(FunctionSpace phi, const nd::view<const double, 5> qdata, FunctionSpace psi, const Domain<> &domain, const DomainType type) {
+void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
+                           FunctionSpace phi,
+                           const nd::view<const double, 5> qdata,
+                           FunctionSpace psi,
+                           const Domain<> & domain,
+                           const DomainType type) {
 
-  return [&, type, phi, psi, qdata](femto::sparse_matrix<> & A) {
+  // dofs are numbered over the whole mesh, quadrature data over the domain
+  uint32_t gdim = domain.mesh.geometry_dimension;
+  uint32_t domain_gdim = domain.geometry_dimension;
 
-    uint32_t test_components = phi.components;
-    uint32_t trial_components = psi.components;
-    // dofs are numbered over the whole mesh, quadrature data over the domain
-    uint32_t gdim = domain.mesh.geometry_dimension;
-    uint32_t domain_gdim = domain.geometry_dimension;
+  GeometryInfo counts = domain.mesh.geometry_counts();
+  GeometryInfo test_offsets = scan(interior_nodes_per_geom(phi, gdim) * counts);
+  GeometryInfo trial_offsets = scan(interior_nodes_per_geom(psi, gdim) * counts);
 
-    stack::array<uint32_t, 5> shape5D = {
-      qdata.shape[0],
-      phi.components, qshape(test_family, test_op, domain_gdim),
-      psi.components, qshape(trial_family, trial_op, domain_gdim)
-    };
+  out.test_space = phi;
+  out.trial_space = psi;
 
-    FEMTO_ASSERT(compatible_shapes(qdata.shape, shape5D), "incompatible array shapes");
-
-    nd::view<const double,5> q5D{qdata.data(), shape5D};
-
-    GeometryInfo counts = domain.mesh.geometry_counts();
-    GeometryInfo test_offsets = scan(interior_nodes_per_geom(phi, gdim) * counts);
-    GeometryInfo trial_offsets = scan(interior_nodes_per_geom(psi, gdim) * counts);
-    auto nrows = total(interior_dofs_per_geom(phi, gdim) * counts);
-    auto ncols = total(interior_dofs_per_geom(psi, gdim) * counts);
-
-    if (A.nnz == 0) {
-      A = blank_sparse_matrix(phi, psi, domain);
-    } else {
-      zero(A.values);
-    }
-
-    uint32_t qoffset = 0;
-    foreach_geometry([&](auto geom){
-
+  uint32_t qoffset = 0;
+  foreach_geometry([&](auto geom) {
     nd::view<const int> elements = domain.active_elements[geom];
-    if (domain_gdim == dimension(geom) && elements.size() > 0) {
-      nd::view<const Connection, 2> connectivity = domain.mesh[geom];
-      nd::view<const double, 2> xi = domain.rule[geom].points;
-      nd::view<const double, 1> weights = domain.rule[geom].weights;
+    uint32_t ne = elements.size();
+    if (domain_gdim == dimension(geom) && ne > 0) {
+      FiniteElement<geom, test_family> test_el{phi.degree};
+      FiniteElement<geom, trial_family> trial_el{psi.degree};
+      out.K[geom].resize({ne, phi.components * psi.components, test_el.num_nodes() * trial_el.num_nodes()});
+      out.test_ids[geom].resize({ne, test_el.num_nodes()});
+      out.trial_ids[geom].resize({ne, trial_el.num_nodes()});
 
-      if constexpr (geom != Geometry::Vertex) {
-        stack::array< uint32_t, 5 > qdata_shape{domain.num_qpts[geom], shape5D[1], shape5D[2], shape5D[3], shape5D[4]};
-        nd::view<const double, 5> geom_qdata{&q5D(qoffset, 0, 0, 0, 0), qdata_shape};
+      uint32_t nq = domain.num_qpts[geom];
+      nd::view<const double, 5> geom_qdata{&qdata(qoffset, 0, 0, 0, 0), {nq, qdata.shape[1], qdata.shape[2], qdata.shape[3], qdata.shape[4]}};
 
-        batched_integrate_spmat<geom, test_family, test_op, trial_family, trial_op >(
-          A.values, A.row_ptr, A.col_ind, 
-          geom_qdata, psi, phi, 
-          trial_offsets, test_offsets, domain.mesh.X, type,
-          connectivity, elements, 
-          xi, weights
-        );
+      batched_element_matrices<geom, test_family, test_op, trial_family, trial_op>(
+        out.K[geom], out.test_ids[geom], out.trial_ids[geom],
+        geom_qdata, psi, phi,
+        trial_offsets, test_offsets, domain.mesh.X, type,
+        domain.mesh[geom], elements,
+        domain.rule[geom].points, domain.rule[geom].weights
+      );
 
-        qoffset += domain.num_qpts[geom];
-      }
+      qoffset += nq;
     }
-
-
   });
-
-    return A;
-
-  };
 }
 
 } // namespace impl

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #include "integrate_spmat.hpp"
@@ -7,18 +8,24 @@ namespace femto {
 
 namespace impl {
 
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::VALUE, Family::H1, DerivedQuantity::VALUE>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::VALUE, Family::H1, DerivedQuantity::GRAD>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::VALUE, Family::Hcurl, DerivedQuantity::VALUE>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::VALUE, Family::Hcurl, DerivedQuantity::CURL>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::VALUE, Family::DG, DerivedQuantity::VALUE>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::VALUE, Family::DG, DerivedQuantity::GRAD>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::CURL, Family::H1, DerivedQuantity::VALUE>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::CURL, Family::H1, DerivedQuantity::GRAD>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::CURL, Family::Hcurl, DerivedQuantity::VALUE>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::CURL, Family::Hcurl, DerivedQuantity::CURL>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::CURL, Family::DG, DerivedQuantity::VALUE>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
-template std::function< void(femto::sparse_matrix<>&) > integrate_sparse_matrix<Family::Hcurl, DerivedQuantity::CURL, Family::DG, DerivedQuantity::GRAD>(FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
+#define INSTANTIATE(TF, TOP, UF, UOP) \
+  template void element_matrices_into<Family::TF, DerivedQuantity::TOP, Family::UF, DerivedQuantity::UOP>( \
+    ElementMatrices<memory::space::cpu> &, FunctionSpace, const nd::view<const double, 5>, FunctionSpace, const Domain<> &, const DomainType);
+
+INSTANTIATE(Hcurl, VALUE, H1, VALUE)
+INSTANTIATE(Hcurl, VALUE, H1, GRAD)
+INSTANTIATE(Hcurl, VALUE, Hcurl, VALUE)
+INSTANTIATE(Hcurl, VALUE, Hcurl, CURL)
+INSTANTIATE(Hcurl, VALUE, DG, VALUE)
+INSTANTIATE(Hcurl, VALUE, DG, GRAD)
+INSTANTIATE(Hcurl, CURL, H1, VALUE)
+INSTANTIATE(Hcurl, CURL, H1, GRAD)
+INSTANTIATE(Hcurl, CURL, Hcurl, VALUE)
+INSTANTIATE(Hcurl, CURL, Hcurl, CURL)
+INSTANTIATE(Hcurl, CURL, DG, VALUE)
+INSTANTIATE(Hcurl, CURL, DG, GRAD)
+
+#undef INSTANTIATE
 
 } // namespace impl
 

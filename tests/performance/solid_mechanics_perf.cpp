@@ -787,7 +787,7 @@ void run_case(const char * name, const Mesh<> & host_mesh, int reps) {
   FunctionSpace space = phi.space;
   auto element_matrices = [&]() {
     femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(
-      space, C5, space, domain, DomainType::ISOPARAMETRIC, library.K, library.test_ids, library.trial_ids);
+      library, space, C5, space, domain, DomainType::ISOPARAMETRIC);
   };
   double s_interpolate = best_of(reps, [&]() { du_dxi_q = evaluate(grad(u), isoparametric(domain)); });
   double s_integrate = best_of(reps, [&]() { element_matrices(); });
@@ -813,7 +813,7 @@ void run_case(const char * name, const Mesh<> & host_mesh, int reps) {
     tables.GX = GX;
     tables.W = W;
   }
-  nd::array<double, 3, mem> K_fused(library.K.shape);
+  nd::array<double, 3, mem> K_fused(library.K[geom].shape);
   auto point_of = [&](int m, auto use) {
     const mat3 * s_old = reinterpret_cast< const mat3 * >(state_old.data());
     switch (m) {
@@ -840,7 +840,7 @@ void run_case(const char * name, const Mesh<> & host_mesh, int reps) {
         t.fused_elements[f] = elements_per_block<geom, P, which, point_t>();
         if (t.fused_elements[f] == 0) { return; }
         t.fused[f] = best_of(reps, [&]() { fused_stiffness<geom, P, which>(K_fused, u, domain, tables, point); });
-        t.fused_error[f] = relative_difference(K_fused, library.K);
+        t.fused_error[f] = relative_difference(K_fused, library.K[geom]);
       };
       variant(std::integral_constant< Fused, Fused::F1 >{}, 0);
       variant(std::integral_constant< Fused, Fused::F2 >{}, 1);
