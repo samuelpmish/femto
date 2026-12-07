@@ -164,3 +164,66 @@ TEST(AssembleTest, residuals) {
     }
   }
 }
+
+// integrate(symmetric(dot(op(phi), C, op(phi)))) == integrate(dot(...)) for a
+// symmetric C, from half of each element matrix
+template < Family f, DerivedQuantity dq >
+void symmetric_test(std::string filename, uint32_t p, uint32_t components, DomainType type) {
+  if (!cuda_device_available()) { GTEST_SKIP() << "No CUDA-capable device is available"; }
+  SCOPED_TRACE(filename + ", p = " + std::to_string(p) + ", components = " + std::to_string(components));
+
+  constexpr memory::space gpu = memory::space::gpu;
+  auto mesh_cpu = Mesh<>::load(FEMTO_MESH_DIR + filename);
+  Mesh<gpu> mesh_gpu = copy_to<gpu>(mesh_cpu);
+  Domain<> domain_cpu(mesh_cpu, MeshQuadratureRule(p + 1));
+  Domain<gpu> domain_gpu(mesh_gpu, MeshQuadratureRule(p + 1));
+  DomainWithType<> d_cpu(type, domain_cpu);
+  DomainWithType<gpu> d_gpu(type, domain_gpu);
+
+  uint32_t qs = qshape(f, dq, mesh_cpu.geometry_dimension);
+  uint32_t nq = total(domain_cpu.num_qpts);
+  nd::array<double, 5, memory::space::cpu> R = femto::random<5>({nq, components, qs, components, qs});
+  nd::array<double, 5, memory::space::cpu> C({nq, components, qs, components, qs});
+  for (uint32_t q = 0; q < nq; q++)
+    for (uint32_t a = 0; a < components; a++) for (uint32_t b = 0; b < qs; b++)
+      for (uint32_t c = 0; c < components; c++) for (uint32_t d = 0; d < qs; d++) {
+        C(q, a, b, c, d) = 0.5 * (R(q, a, b, c, d) + R(q, c, d, a, b));
+      }
+  nd::array<double, 5, gpu> C_gpu = nd::copy_to<gpu>(C);
+  auto phi = op<dq>(BasisFunction<f>(p, components));
+
+  sparse_matrix<> K = integrate(dot(phi, C, phi), d_cpu);
+  sparse_matrix<> S = integrate(symmetric(dot(phi, C, phi)), d_cpu);
+  sparse_matrix<gpu> K_gpu = integrate(dot(phi, C_gpu, phi), d_gpu);
+  sparse_matrix<gpu> S_gpu = integrate(symmetric(dot(phi, C_gpu, phi)), d_gpu);
+  sparse_matrix<> K_gpu_h = K_gpu, S_gpu_h = S_gpu;
+
+  EXPECT_LT(relative_error(K.values, S.values), 1.0e-14);
+  EXPECT_LT(relative_error(K_gpu_h.values, S_gpu_h.values), 1.0e-14);
+  EXPECT_TRUE(S.symmetry == Symmetry::Symmetric && S_gpu_h.symmetry == Symmetry::Symmetric);
+  EXPECT_TRUE(K.symmetry == Symmetry::Unsymmetric);
+
+  // element_integrate(symmetric(...)) + assemble() gives the same matrix
+  ElementMatrices<gpu> em = element_integrate(symmetric(dot(phi, C_gpu, phi)), d_gpu);
+  sparse_matrix<gpu> A_gpu;
+  assemble(A_gpu, em, domain_gpu);
+  sparse_matrix<> A_gpu_h = A_gpu;
+  EXPECT_LT(relative_error(K_gpu_h.values, A_gpu_h.values), 1.0e-14);
+}
+
+TEST(AssembleTest, symmetric) {
+  for (auto mesh : {"patch_test_tris_and_quads.json", "patch_test_tets_and_hexes.json"}) {
+    for (uint32_t p = 1; p <= 3; p++) {
+      symmetric_test<H1, GRAD>(mesh, p, 1, SPATIAL);
+      symmetric_test<H1, VALUE>(mesh, p, 1, ISO);
+    }
+  }
+  for (auto mesh : {"patch_test_tets.json", "patch_test_hexes.json"}) {
+    for (uint32_t p = 1; p <= 2; p++) {
+      symmetric_test<H1, GRAD>(mesh, p, 3, SPATIAL);
+      symmetric_test<Hcurl, CURL>(mesh, p, 1, SPATIAL);
+      symmetric_test<Hcurl, VALUE>(mesh, p, 1, ISO);
+      symmetric_test<DG, GRAD>(mesh, p, 1, SPATIAL);
+    }
+  }
+}

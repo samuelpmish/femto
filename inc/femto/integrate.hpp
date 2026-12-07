@@ -166,7 +166,8 @@ void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
                            const tangent_t & tangent,
                            FunctionSpace psi,
                            const Domain<> & domain,
-                           const DomainType type);
+                           const DomainType type,
+                           const bool symmetric);
 
 #ifdef NDARRAY_ENABLE_CUDA
 template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op, typename tangent_t >
@@ -175,88 +176,63 @@ void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
                            const tangent_t & tangent,
                            FunctionSpace psi,
                            const Domain<memory::space::gpu> & domain,
-                           const DomainType type);
+                           const DomainType type,
+                           const bool symmetric);
 #endif
 
+// the tangent of a sparse matrix integrand, as element_matrices_into() takes
+// it: the stored array as a checked 5D view, or the tangent action itself
+template < uint32_t n, memory::space mem_space, DerivedQuantity test_dq, Family test_f, DerivedQuantity trial_dq, Family trial_f >
+nd::view<const double, 5, (mem_space == memory::space::gpu) ? memory::space::gpu : memory::space::cpu> tangent_of(
+  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, nd::array<double, n, mem_space>, BasisFunctionOp<trial_dq, trial_f> > & integrand,
+  uint32_t gdim) {
+  FunctionSpace test_space = integrand.test.function.space;
+  FunctionSpace trial_space = integrand.trial.function.space;
+  const nd::array<double, n, mem_space> & qdata = integrand.qdata;
+  stack::array<uint32_t, 5> shape5D = {
+    qdata.shape[0],
+    test_space.components, qshape(test_f, test_dq, gdim),
+    trial_space.components, qshape(trial_f, trial_dq, gdim)
+  };
+  FEMTO_ASSERT(compatible_shapes(qdata.shape, shape5D), "incompatible array shapes");
+  return {qdata.data(), shape5D};
+}
+
+template < typename T1, typename F, typename T3 >
+const TangentAction<F> & tangent_of(const WeightedIntegrand< T1, TangentAction<F>, T3 > & integrand, uint32_t) {
+  return integrand.qdata;
+}
+
 // sparse matrices are element matrices, assembled
-template < Family test_family, DerivedQuantity test_op, Family trial_family, DerivedQuantity trial_op, memory::space mem_space, typename tangent_t >
-std::function< void(femto::sparse_matrix<mem_space>&) > integrate_sparse_matrix(
-  FunctionSpace phi,
-  const tangent_t & qdata,
-  FunctionSpace psi,
+template < DerivedQuantity test_dq, Family test_f, typename T2, DerivedQuantity trial_dq, Family trial_f, memory::space mem_space >
+std::function< void(femto::sparse_matrix<mem_space>&) > integrate_weighted_integrand(
+  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, T2, BasisFunctionOp<trial_dq, trial_f> > & integrand,
   const Domain<mem_space> & domain,
-  const DomainType type) {
-  return [&domain, phi, qdata, psi, type](femto::sparse_matrix<mem_space> & A) {
+  const DomainType type,
+  const bool symmetric = false) {
+  auto tangent = tangent_of(integrand, domain.geometry_dimension);
+  FunctionSpace phi = integrand.test.function.space;
+  FunctionSpace psi = integrand.trial.function.space;
+  return [&domain, phi, tangent, psi, type, symmetric](femto::sparse_matrix<mem_space> & A) {
     // ponytail: one scratch per thread and memory space, reused by every
     // integrate() so a refill does not allocate (and zero) the element
     // matrices again; it stays allocated at the size of the largest matrix
     // integrated.  If that footprint matters, integrate the elements in
     // chunks and assemble each chunk before the next
     static thread_local ElementMatrices<mem_space> em;
-    element_matrices_into<test_family, test_op, trial_family, trial_op>(em, phi, qdata, psi, domain, type);
+    element_matrices_into<test_f, test_dq, trial_f, trial_dq>(em, phi, tangent, psi, domain, type, symmetric);
     assemble(A, em, domain);
+    if (symmetric) { A.symmetry = Symmetry::Symmetric; }
   };
 }
 
-template < uint32_t n, memory::space mem_space, DerivedQuantity test_dq, Family test_f, DerivedQuantity trial_dq, Family trial_f >
+template < typename T, memory::space mem_space >
 std::function< void(femto::sparse_matrix<mem_space>&) > integrate_weighted_integrand(
-  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, nd::array<double, n, mem_space>, BasisFunctionOp<trial_dq, trial_f> > & integrand,
-  const Domain<> & domain,
-  const DomainType type) {
-
-  FunctionSpace test_space = integrand.test.function.space;
-  FunctionSpace trial_space = integrand.trial.function.space;
-  const nd::array<double, n, mem_space> & qdata = integrand.qdata;
-  uint32_t gdim = domain.geometry_dimension;
-
-  stack::array<uint32_t, 5> shape5D = {
-    qdata.shape[0],
-    test_space.components, qshape(test_f, test_dq, gdim),
-    trial_space.components, qshape(trial_f, trial_dq, gdim)
-  };
-
-  FEMTO_ASSERT(compatible_shapes(qdata.shape, shape5D), "incompatible array shapes");
-
-  nd::view<const double, 5> q5D{qdata.data(), shape5D};
-  return integrate_sparse_matrix< test_f, test_dq, trial_f, trial_dq, memory::space::cpu >(test_space, q5D, trial_space, domain, type);
-
-}
-
-// sparse matrices from a tangent action, on either device
-template < memory::space mem_space, DerivedQuantity test_dq, Family test_f, typename F, DerivedQuantity trial_dq, Family trial_f >
-std::function< void(femto::sparse_matrix<mem_space>&) > integrate_weighted_integrand(
-  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, TangentAction<F>, BasisFunctionOp<trial_dq, trial_f> > & integrand,
+  const SymmetricOnly<T> & integrand,
   const Domain<mem_space> & domain,
   const DomainType type) {
-  return integrate_sparse_matrix< test_f, test_dq, trial_f, trial_dq, mem_space >(
-    integrand.test.function.space, integrand.qdata, integrand.trial.function.space, domain, type);
+  return integrate_weighted_integrand(static_cast<const T &>(integrand), domain, type, true);
 }
-
-#ifdef NDARRAY_ENABLE_CUDA
-template < uint32_t n, DerivedQuantity test_dq, Family test_f, DerivedQuantity trial_dq, Family trial_f >
-std::function< void(femto::sparse_matrix<memory::space::gpu>&) > integrate_weighted_integrand(
-  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, nd::array<double, n, memory::space::gpu>, BasisFunctionOp<trial_dq, trial_f> > & integrand,
-  const Domain<memory::space::gpu> & domain,
-  const DomainType type) {
-
-  FunctionSpace test_space = integrand.test.function.space;
-  FunctionSpace trial_space = integrand.trial.function.space;
-  const nd::array<double, n, memory::space::gpu> & qdata = integrand.qdata;
-  uint32_t gdim = domain.geometry_dimension;
-
-  stack::array<uint32_t, 5> shape5D = {
-    qdata.shape[0],
-    test_space.components, qshape(test_f, test_dq, gdim),
-    trial_space.components, qshape(trial_f, trial_dq, gdim)
-  };
-
-  FEMTO_ASSERT(compatible_shapes(qdata.shape, shape5D), "incompatible array shapes");
-
-  nd::view<const double, 5, memory::space::gpu> q5D{qdata.data(), shape5D};
-  return integrate_sparse_matrix< test_f, test_dq, trial_f, trial_dq, memory::space::gpu >(test_space, q5D, trial_space, domain, type);
-
-}
-#endif
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -344,29 +320,20 @@ auto integrate(const integrand_t & integrand, const DomainWithType<memory::space
 // like the sparse matrix form of integrate(), but returns the element
 // matrices instead of assembling them: see ElementMatrices for the layout,
 // and assemble() for turning them into a sparse matrix
-template < uint32_t n, memory::space mem_space, DerivedQuantity test_dq, Family test_f, DerivedQuantity trial_dq, Family trial_f >
+template < DerivedQuantity test_dq, Family test_f, typename T2, DerivedQuantity trial_dq, Family trial_f, memory::space mem_space >
 ElementMatrices<mem_space> element_integrate(
-  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, nd::array<double, n, mem_space>, BasisFunctionOp<trial_dq, trial_f> > & integrand,
-  const DomainWithType<mem_space> & d) {
-
-  FunctionSpace test_space = integrand.test.function.space;
-  FunctionSpace trial_space = integrand.trial.function.space;
-  const nd::array<double, n, mem_space> & qdata = integrand.qdata;
-  uint32_t gdim = d.domain.geometry_dimension;
-
-  stack::array<uint32_t, 5> shape5D = {
-    qdata.shape[0],
-    test_space.components, qshape(test_f, test_dq, gdim),
-    trial_space.components, qshape(trial_f, trial_dq, gdim)
-  };
-
-  FEMTO_ASSERT(compatible_shapes(qdata.shape, shape5D), "incompatible array shapes");
-
+  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, T2, BasisFunctionOp<trial_dq, trial_f> > & integrand,
+  const DomainWithType<mem_space> & d,
+  const bool symmetric = false) {
   ElementMatrices<mem_space> em;
-  nd::view<const double, 5, mem_space> q5D{qdata.data(), shape5D};
-  impl::element_matrices_into< test_f, test_dq, trial_f, trial_dq >(em, test_space, q5D, trial_space, d.domain, d.type);
+  impl::element_matrices_into< test_f, test_dq, trial_f, trial_dq >(em, integrand.test.function.space, impl::tangent_of(integrand, d.domain.geometry_dimension),
+                                                                     integrand.trial.function.space, d.domain, d.type, symmetric);
   return em;
+}
 
+template < typename T, memory::space mem_space >
+ElementMatrices<mem_space> element_integrate(const SymmetricOnly<T> & integrand, const DomainWithType<mem_space> & d) {
+  return element_integrate(static_cast<const T &>(integrand), d, true);
 }
 
 // the element residuals of integrate(dot(f, phi), d), before assembly
@@ -379,14 +346,6 @@ ElementResiduals<mem_space> element_integrate(
   return er;
 }
 
-template < memory::space mem_space, DerivedQuantity test_dq, Family test_f, typename F, DerivedQuantity trial_dq, Family trial_f >
-ElementMatrices<mem_space> element_integrate(
-  const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, TangentAction<F>, BasisFunctionOp<trial_dq, trial_f> > & integrand,
-  const DomainWithType<mem_space> & d) {
-  ElementMatrices<mem_space> em;
-  impl::element_matrices_into< test_f, test_dq, trial_f, trial_dq >(em, integrand.test.function.space, integrand.qdata, integrand.trial.function.space, d.domain, d.type);
-  return em;
-}
 
 
 

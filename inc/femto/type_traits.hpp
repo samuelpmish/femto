@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -80,6 +81,11 @@ struct is_a_weighted_integrand < WeightedIntegrand< T1, T2, T3 > >{
 
 template < typename T1, typename T2, typename T3 >
 struct is_a_weighted_integrand < DiagonalOnly< WeightedIntegrand< T1, T2, T3 > > >{
+  static constexpr bool value = true;
+};
+
+template < typename T1, typename T2, typename T3 >
+struct is_a_weighted_integrand < SymmetricOnly< WeightedIntegrand< T1, T2, T3 > > >{
   static constexpr bool value = true;
 };
 

@@ -37,7 +37,11 @@
 #include "misc/macros.hpp"
 
 #include <algorithm>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <type_traits>
+#include <vector>
 
 #ifdef FEMTO_ENABLE_CUDA
 
@@ -65,6 +69,41 @@ __device__ __forceinline__ mat<tq, uq> pull_back(const mat<tq, uq> & C, const ma
     for (uint32_t m = 0; m < uq; m++) { output(k, m) = hat_f[m]; }
   }
   return output;
+}
+
+// test nodes per thread in the pair loop (see there)
+__host__ __device__ constexpr uint32_t pair_rows(uint32_t BT, uint32_t BU) { return (BT * BU == 1) ? 2 : 1; }
+
+// for a symmetric element matrix: the (I-block, J) pairs with I <= J, per
+// tile of JT trial nodes, packed (I0 << 16 | J) and listed I-block-major so
+// consecutive threads take consecutive J.  pairs[offsets[t], offsets[t+1])
+// covers tile t.  The lists only depend on (NN, RI, JT), so they are built
+// once and kept for the life of the process
+struct UpperTrianglePairs {
+  nd::array<uint32_t, 1, memory::space::gpu> pairs;
+  nd::array<uint32_t, 1, memory::space::gpu> offsets;
+};
+
+inline const UpperTrianglePairs & upper_triangle_pairs(uint32_t NN, uint32_t RI, uint32_t JT) {
+  static std::mutex mutex;
+  static std::map< std::tuple<uint32_t, uint32_t, uint32_t>, UpperTrianglePairs > cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto key = std::make_tuple(NN, RI, JT);
+  if (cache.count(key)) { return cache.at(key); }
+  std::vector<uint32_t> list, starts{0};
+  for (uint32_t j0 = 0; j0 < NN; j0 += JT) {
+    for (uint32_t I0 = 0; I0 < NN; I0 += RI) {
+      for (uint32_t J = std::max(j0, I0); J < std::min(j0 + JT, NN); J++) { list.push_back((I0 << 16) | J); }
+    }
+    starts.push_back(uint32_t(list.size()));
+  }
+  nd::array<uint32_t, 1, memory::space::cpu> p({uint32_t(list.size())}), o({uint32_t(starts.size())});
+  std::copy(list.begin(), list.end(), &p[0]);
+  std::copy(starts.begin(), starts.end(), &o[0]);
+  UpperTrianglePairs & entry = cache[key];
+  entry.pairs = p;
+  entry.offsets = o;
+  return entry;
 }
 
 // whether the pull-back reads the inverse jacobian, or only its determinant
@@ -158,7 +197,9 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
   nd::view<const double, 1, memory::space::gpu> det_dX_dxi_q,
   uint32_t qpts_per_element,
   uint32_t JT,
-  bool stage_tables) {
+  bool stage_tables,
+  nd::view<const uint32_t, 1, memory::space::gpu> upper_pairs,
+  nd::view<const uint32_t, 1, memory::space::gpu> tile_offsets) {
 
   constexpr uint32_t gdim = dimension(geom);
   constexpr uint32_t tq = qshape(test_family, test_op, gdim);
@@ -378,9 +419,13 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
     // used RI times.  The pair loop is bound by shared memory bandwidth, so
     // scalar forms take RI = 2; vector H1 already reuses phi over its 3 x 3
     // block, and 2 x 9 accumulators cost more in registers than they save
-    constexpr uint32_t RI = (BT * BU == 1) ? 2 : 1;
+    // A symmetric element matrix (upper_pairs not empty) takes only the pairs
+    // with I <= J, from a compact list so no thread idles on a skipped pair
+    constexpr uint32_t RI = pair_rows(BT, BU);
+    const bool symmetric = upper_pairs.shape[0] > 0;
+    const uint32_t tile = j0 / JT;
     const uint32_t row_blocks = (NNt + RI - 1) / RI;
-    const uint32_t pairs = row_blocks * nj;
+    const uint32_t pairs = symmetric ? tile_offsets[tile + 1] - tile_offsets[tile] : row_blocks * nj;
     const uint32_t items_per_element = pairs * (NCt / BT) * blocks_u;
     for (uint32_t idx = block_tid; idx < elem_per_block * items_per_element; idx += block_stride) {
       uint32_t l = idx / items_per_element;
@@ -388,8 +433,15 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
       uint32_t cb = (idx % items_per_element) / pairs;
       uint32_t ci0 = (cb / blocks_u) * BT;
       uint32_t cj0 = (cb % blocks_u) * BU;
-      uint32_t I0 = (pair / nj) * RI;
-      uint32_t jj = pair % nj;
+      uint32_t I0, jj;
+      if (symmetric) {
+        uint32_t packed = upper_pairs[tile_offsets[tile] + pair];
+        I0 = packed >> 16;
+        jj = (packed & 0xFFFFu) - j0;
+      } else {
+        I0 = (pair / nj) * RI;
+        jj = pair % nj;
+      }
       if (first_elem + l >= num_elements) { continue; }
 
       double A[RI][BT][BU];
@@ -415,10 +467,15 @@ __global__ void __launch_bounds__(512, 2) element_matrix_kernel(
       }
 
       for (uint32_t r = 0; r < RI; r++) {
-        if (I0 + r < NNt) {
+        const uint32_t I = I0 + r;
+        const uint32_t J = j0 + jj;
+        if (I < NNt && (!symmetric || I <= J)) {
           for (uint32_t a = 0; a < BT; a++) {
             for (uint32_t b = 0; b < BU; b++) {
-              K_e(first_elem + l, (ci0 + a) * NCu + cj0 + b, (I0 + r) * NNu + j0 + jj) = A[r][a][b];
+              K_e(first_elem + l, (ci0 + a) * NCu + cj0 + b, I * NNu + J) = A[r][a][b];
+              // a symmetric matrix also gets the transposed entry, so K_e is
+              // complete and assemble() reads it as usual
+              if (symmetric && I < J) { K_e(first_elem + l, (cj0 + b) * NCu + ci0 + a, J * NNu + I) = A[r][a][b]; }
             }
           }
         }
@@ -444,7 +501,8 @@ void launch_element_matrix_kernel(nd::view<double, 3, memory::space::gpu> K_e,
                                   nd::view<const double, 1> weights,
                                   nd::view<const double, 3, memory::space::gpu> dxi_dX,
                                   nd::view<const double, 1, memory::space::gpu> det_dX_dxi,
-                                  bool spatial) {
+                                  bool spatial,
+                                  bool symmetric) {
   constexpr uint32_t gdim = dimension(geom);
   constexpr uint32_t tq = qshape(test_family, test_op, gdim);
   constexpr uint32_t uq = qshape(trial_family, trial_op, gdim);
@@ -519,9 +577,20 @@ void launch_element_matrix_kernel(nd::view<double, 3, memory::space::gpu> K_e,
     }
     uint32_t grid_size = (num_elements + elem_per_block - 1) / elem_per_block;
 
+    // half the pairs only pays for elements with enough of them: on p1 tets
+    // (4 nodes) it measured 5% slower, from p2 tets (10 nodes) up 1.1-1.3x
+    // faster.  Smaller elements are formed in full
+    nd::view<const uint32_t, 1, memory::space::gpu> upper_pairs, tile_offsets;
+    if (symmetric && NNt >= 10) {
+      const UpperTrianglePairs & list = upper_triangle_pairs(NNt, pair_rows(BT, BU), JT);
+      upper_pairs = list.pairs;
+      tile_offsets = list.offsets;
+    }
+
     kernel<<<grid_size, dim3{bx(), 1, elem_per_block}, shmem_size()>>>(
         K_e, test_ids_out, trial_ids_out, test_el, trial_el, tangent, NCt, NCu, qoffset, test_offsets, trial_offsets,
-        connectivity, elements, test_table, trial_table_view, weights_device, dxi_dX, det_dX_dxi, qpts_per_element, JT, stage_tables);
+        connectivity, elements, test_table, trial_table_view, weights_device, dxi_dX, det_dX_dxi, qpts_per_element, JT, stage_tables,
+        upper_pairs, tile_offsets);
     CUDA_CHECK(cudaGetLastError());
   };
 
@@ -558,7 +627,8 @@ void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
                            const tangent_t & tangent,
                            FunctionSpace psi,
                            const Domain<memory::space::gpu> & domain,
-                           const DomainType type) {
+                           const DomainType type,
+                           const bool symmetric) {
 
   // dofs are numbered over the whole mesh, quadrature data over the domain
   uint32_t gdim = domain.mesh.geometry_dimension;
@@ -608,7 +678,7 @@ void element_matrices_into(ElementMatrices<memory::space::gpu> & out,
 
         spmat_cuda::launch_element_matrix_kernel<geom, test_family, test_op, trial_family, trial_op>(
           out.K[geom], out.test_ids[geom], out.trial_ids[geom], tangent, qoffset, phi, psi, test_offsets, trial_offsets,
-          domain.mesh[geom], elements, domain.rule[geom].points, domain.rule[geom].weights, geom_dxi_dX, geom_det, spatial);
+          domain.mesh[geom], elements, domain.rule[geom].points, domain.rule[geom].weights, geom_dxi_dX, geom_det, spatial, symmetric);
       } else {
         FEMTO_ERROR("tangent action's input / output types do not fit this element geometry");
       }

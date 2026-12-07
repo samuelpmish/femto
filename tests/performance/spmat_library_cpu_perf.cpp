@@ -48,7 +48,12 @@ int main(int argc, char * argv[]) {
   uint32_t nq = total(domain.num_qpts);
   nd::array<double, 5, memory::space::cpu> C({nq, nc, 3, nc, 3});
   nd::array<double, 3, memory::space::cpu> f({nq, nc, 3});
-  for (uint32_t i = 0; i < C.size(); i++) { C[i] = 1.0 + 0.001 * (i % 97); }
+  // a symmetric tangent, C(q, a, b, c, d) == C(q, c, d, a, b)
+  for (uint32_t q = 0; q < nq; q++)
+    for (uint32_t a = 0; a < nc; a++) for (uint32_t b = 0; b < 3; b++)
+      for (uint32_t c = 0; c < nc; c++) for (uint32_t d = 0; d < 3; d++) {
+        C(q, a, b, c, d) = 1.0 + 0.001 * double((q % 97 + (a * 3 + b) * (c * 3 + d)) % 89);
+      }
   for (uint32_t i = 0; i < f.size(); i++) { f[i] = 1.0 + 0.001 * (i % 89); }
 
   auto integrand = dot(grad(phi), C, grad(phi));
@@ -58,11 +63,23 @@ int main(int argc, char * argv[]) {
 
   nd::view<const double, 5> C5{C.data(), C.shape};
   double t_element = best_ms([&]() {
-    femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::ISOPARAMETRIC);
+    femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::ISOPARAMETRIC, false);
   }, reps);
   double t_assemble = best_ms([&]() { assemble(K, em, domain); }, reps);
   double t_integrate = best_ms([&]() { K = integrate(integrand, iso); }, reps);
   double t_residual = best_ms([&]() { r = integrate(dot(f, grad(phi)), iso); }, reps);
+
+  // the same form declared self-adjoint
+  sparse_matrix<> S = integrate(symmetric(integrand), iso);
+  double t_sym = best_ms([&]() { S = integrate(symmetric(integrand), iso); }, reps);
+  double t_sym_element = best_ms([&]() {
+    femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::ISOPARAMETRIC, true);
+  }, reps);
+  K = integrate(integrand, iso);
+  double sn = 0.0, sd = 0.0;
+  for (uint32_t i = 0; i < K.nnz; i++) { double d = S.values[i] - K.values[i]; sn += d * d; sd += K.values[i] * K.values[i]; }
+  printf("SYMMETRIC,%s_p%u_%s,integrate_ms,%.1f,%.1f,element_ms,%.1f,%.1f,rel_err,%.2e\n", prob.c_str(), p, tets ? "tet" : "hex",
+         t_integrate, t_sym, t_element, t_sym_element, std::sqrt(sn / sd));
 
   double norm = 0.0;
   for (uint32_t i = 0; i < K.nnz; i++) { norm += K.values[i] * K.values[i]; }

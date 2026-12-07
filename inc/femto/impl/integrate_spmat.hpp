@@ -28,6 +28,18 @@ namespace femto {
 
 namespace impl {
 
+// two contractions, chosen by measurement (femto_ball tets, cube hexes, 32
+// threads): dense (I, J) pairs, K = sum_q phi_I . DB_J, do least overhead per
+// flop -- 3x faster than columns on p1 hex elasticity, 1.2x on p2 vector
+// problems -- while columns integrated by the element's own (sum-factorized,
+// on quads / hexes) integrate_flux / integrate_source do fewest flops: 1.8x
+// faster on p3 hexes, 1.2x on scalar p2 tets.  Only the pairs path can skip
+// the lower half of a symmetric element matrix
+inline bool cpu_dense_pairs(FunctionSpace test_space, FunctionSpace trial_space) {
+  uint32_t degree = std::max(test_space.degree, trial_space.degree);
+  return (degree <= 1) || (degree == 2 && test_space.components * trial_space.components > 1);
+}
+
 template < Geometry geom,
            Family test_family,
            DerivedQuantity test_op,
@@ -48,7 +60,8 @@ void batched_element_matrices(nd::view<double, 3> K_e,
                               nd::view<const Connection, 2> connectivity,
                               const nd::view<const int> elements,
                               const nd::view<const double, 2> xi,
-                              const nd::view<const double, 1> weights) {
+                              const nd::view<const double, 1> weights,
+                              const bool symmetric) {
 
   constexpr uint32_t gdim = dimension(geom);
   constexpr uint32_t tq = qshape(test_family, test_op, gdim);
@@ -96,14 +109,7 @@ void batched_element_matrices(nd::view<double, 3> K_e,
   constexpr uint32_t test_shape_rank = array_rank<decltype(test_shape_fns)>::value;
   nd::view<double, test_shape_rank> phi_table(test_shape_fns.data(), test_shape_fns.shape);
 
-  // two contractions, chosen by measurement (femto_ball tets, cube hexes, 32
-  // threads): dense (I, J) pairs, K = sum_q phi_I . DB_J, do least overhead
-  // per flop -- 3x faster than columns on p1 hex elasticity, 1.2x on p2
-  // vector problems -- while columns integrated by the element's own
-  // (sum-factorized, on quads / hexes) integrate_flux / integrate_source do
-  // fewest flops: 1.8x faster on p3 hexes, 1.2x on scalar p2 tets
-  const uint32_t degree = std::max(test_space.degree, trial_space.degree);
-  const bool dense_pairs = (degree <= 1) || (degree == 2 && NCt * NCu > 1);
+  const bool dense_pairs = cpu_dense_pairs(test_space, trial_space);
 
   // number of quadrature points per direction, for the tensor-product tables
   uint32_t q1D = 1;
@@ -202,18 +208,31 @@ void batched_element_matrices(nd::view<double, 3> K_e,
         }
 
         // K(I, J) = sum_q phi_I(q) . DB_J(q), one row at a time so the
-        // innermost loop runs over J, contiguous in both DB and K_e
+        // innermost loop runs over J, contiguous in both DB and K_e; a
+        // symmetric matrix only computes J >= I, and copies the rest
         for (uint32_t c = 0; c < NCt * NCu; c++) {
           for (uint32_t I = 0; I < NNt; I++) {
+            const uint32_t J0 = symmetric ? I : 0;
             double * row = &K_e(e, c, I * NNu);
-            for (uint32_t J = 0; J < NNu; J++) { row[J] = 0.0; }
+            for (uint32_t J = J0; J < NNu; J++) { row[J] = 0.0; }
             for (uint32_t q = 0; q < qpts_per_element; q++) {
               const vec<tq> p = phi(q, I);
               const vec<tq> * db = &DB(q, c, 0);
-              for (uint32_t J = 0; J < NNu; J++) {
+              for (uint32_t J = J0; J < NNu; J++) {
                 double s = 0.0;
                 for (uint32_t k = 0; k < tq; k++) { s += p[k] * db[J][k]; }
                 row[J] += s;
+              }
+            }
+          }
+        }
+        if (symmetric) {
+          for (uint32_t ci = 0; ci < NCt; ci++) {
+            for (uint32_t cj = 0; cj < NCu; cj++) {
+              for (uint32_t I = 1; I < NNt; I++) {
+                for (uint32_t J = 0; J < I; J++) {
+                  K_e(e, ci * NCu + cj, I * NNu + J) = K_e(e, cj * NCu + ci, J * NNu + I);
+                }
               }
             }
           }
@@ -265,7 +284,8 @@ void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
                            const tangent_t & tangent,
                            FunctionSpace psi,
                            const Domain<> & domain,
-                           const DomainType type) {
+                           const DomainType type,
+                           const bool symmetric) {
 
   // dofs are numbered over the whole mesh, quadrature data over the domain
   uint32_t gdim = domain.mesh.geometry_dimension;
@@ -301,7 +321,8 @@ void element_matrices_into(ElementMatrices<memory::space::cpu> & out,
           tangent, qoffset, phi, psi,
           test_offsets, trial_offsets, domain.mesh.X, type,
           domain.mesh[geom], elements,
-          domain.rule[geom].points, domain.rule[geom].weights
+          domain.rule[geom].points, domain.rule[geom].weights,
+          symmetric
         );
       } else {
         FEMTO_ERROR("tangent action's input / output types do not fit this element geometry");

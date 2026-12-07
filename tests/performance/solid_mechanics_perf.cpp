@@ -787,7 +787,7 @@ void run_case(const char * name, const Mesh<> & host_mesh, int reps) {
   FunctionSpace space = phi.space;
   auto element_matrices = [&]() {
     femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(
-      library, space, C5, space, domain, DomainType::ISOPARAMETRIC);
+      library, space, C5, space, domain, DomainType::ISOPARAMETRIC, false);
   };
   double s_interpolate = best_of(reps, [&]() { du_dxi_q = evaluate(grad(u), isoparametric(domain)); });
   double s_integrate = best_of(reps, [&]() { element_matrices(); });

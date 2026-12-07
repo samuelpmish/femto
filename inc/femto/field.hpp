@@ -347,6 +347,13 @@ struct DiagonalOnly : public T {};
 template < typename T >
 DiagonalOnly(T) -> DiagonalOnly<T>;
 
+// a self-adjoint bilinear form, see symmetric(...) below
+template < typename T >
+struct SymmetricOnly : public T {};
+
+template < typename T >
+SymmetricOnly(T) -> SymmetricOnly<T>;
+
 template < typename T, uint32_t n, memory::space mem_space, Family f >
 auto operator*(const nd::array<T,n,mem_space> & data, const BasisFunction<f> & phi) {
   return WeightedIntegrand< BasisFunctionOp<DerivedQuantity::VALUE, f>, nd::array<T,n,mem_space>, void >{as_op(phi), data};
@@ -375,6 +382,20 @@ auto diagonal(WeightedIntegrand< BasisFunctionOp<dq, f>, nd::array<T,n,mem_space
   );
 
   return DiagonalOnly{integrand};
+}
+
+// declares the form self-adjoint: the same basis function and operator on
+// both sides (checked) and a symmetric tangent, C(q, ci, k, cj, m) ==
+// C(q, cj, m, ci, k), or an action with that property (promised, not
+// checked: e.g. diffusion, curl-curl, mass, hyperelasticity).  Only half of
+// each element matrix is then formed, and the matrix integrate() returns is
+// marked Symmetry::Symmetric
+//
+//   K = integrate(symmetric(dot(grad(phi), C, grad(phi))), domain);
+template < typename T2, DerivedQuantity dq, Family f >
+auto symmetric(WeightedIntegrand< BasisFunctionOp<dq, f>, T2, BasisFunctionOp<dq, f> > integrand) {
+  FEMTO_ASSERT(integrand.test.function == integrand.trial.function, "symmetric(...) requires the same test and trial space");
+  return SymmetricOnly{integrand};
 }
 
 ////////////////////////////////////////////////////////////////////////////////

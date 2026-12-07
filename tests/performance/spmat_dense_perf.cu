@@ -122,7 +122,7 @@ static void run_pair(const char * label, const WeightedIntegrand<BasisFunctionOp
   nd::view<const double, 5, memory::space::gpu> q5D{integrand.qdata.data(), shape5D};
   ElementMatrices<memory::space::gpu> em = element_integrate(integrand, dwt);
   auto dense = [&]() {
-    femto::impl::element_matrices_into<family, test_dq, family, trial_dq>(em, phi, q5D, psi, dwt.domain, dwt.type);
+    femto::impl::element_matrices_into<family, test_dq, family, trial_dq>(em, phi, q5D, psi, dwt.domain, dwt.type, false);
   };
   double t_dense = bench(dense, reps);
 
@@ -135,6 +135,20 @@ static void run_pair(const char * label, const WeightedIntegrand<BasisFunctionOp
   sparse_matrix<> Ah = A;
   double num = 0.0, den = 0.0;
   for (size_t k = 0; k < Kh.nnz; k++) { double d = Ah.values[k] - Kh.values[k]; num += d * d; den += Kh.values[k] * Kh.values[k]; }
+  // the same form declared self-adjoint (every problem here has a symmetric tangent)
+  if constexpr (test_dq == trial_dq) {
+    sparse_matrix<memory::space::gpu> S = integrate(symmetric(integrand), dwt);
+    double t_sym = bench([&]() { S = integrate(symmetric(integrand), dwt); }, reps);
+    double t_sym_element = bench([&]() {
+      femto::impl::element_matrices_into<family, test_dq, family, trial_dq>(em, phi, q5D, psi, dwt.domain, dwt.type, true);
+    }, reps);
+    double t_sym_assemble = bench([&]() { assemble(S, em, dwt.domain); }, reps);
+    sparse_matrix<> Sh = S;
+    double sn = 0.0, sd = 0.0;
+    for (size_t k = 0; k < Kh.nnz; k++) { double d = Sh.values[k] - Kh.values[k]; sn += d * d; sd += Kh.values[k] * Kh.values[k]; }
+    printf("SYMMETRIC,%s,integrate_ms,%.4f,%.4f,element_ms,%.4f,%.4f,assemble_ms,%.4f,%.4f,rel_err,%.2e\n",
+           label, t_csr, t_sym, t_dense, t_sym_element, t_assemble, t_sym_assemble, std::sqrt(sn / sd));
+  }
   const Geometry geom = (dwt.domain.mesh[Geometry::Tetrahedron].shape[0] > 0) ? Geometry::Tetrahedron : Geometry::Hexahedron;
   // compulsory traffic: K_e + id stores, qdata + connectivity reads
   double write_bytes = double(em.K[geom].size()) * 8.0 + 2.0 * double(nelem) * nodes * 4.0;
@@ -210,9 +224,9 @@ int main(int argc, char * argv[]) {
     double t_action = bench([&]() { K_action = integrate(dot(grad(phi), tangent_action(tangent), grad(phi)), spatial); }, reps);
     ElementMatrices<gpu> em;
     nd::view<const double, 5, gpu> C5{C.data(), C.shape};
-    double e_dense = bench([&]() { femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::SPATIAL); }, reps);
+    double e_dense = bench([&]() { femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::SPATIAL, false); }, reps);
     auto ta = tangent_action(tangent);
-    double e_action = bench([&]() { femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, ta, phi.space, domain, DomainType::SPATIAL); }, reps);
+    double e_action = bench([&]() { femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, ta, phi.space, domain, DomainType::SPATIAL, false); }, reps);
     sparse_matrix<> Kd = K_dense, Ka = K_action;
     printf("RESULT,%s,dense_ms,%.4f,action_ms,%.4f,dense_element_ms,%.4f,action_element_ms,%.4f,dense_qdata_GB,%.3f,action_qdata_GB,%.3f,rel_err,%.2e\n",
            label.c_str(), t_dense, t_action, e_dense, e_action, double(C.size()) * 8e-9, double(lin.size()) * sizeof(NeoHookeanModel::Linearization) * 1e-9,
