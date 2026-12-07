@@ -114,3 +114,53 @@ TEST(AssembleTest, DG) {
     }
   }
 }
+
+// element_integrate(dot(f, phi)) + assemble(r, ...) for residuals
+template < Family f, DerivedQuantity dq >
+void residual_test(std::string filename, uint32_t p, uint32_t components, DomainType type) {
+  if (!cuda_device_available()) { GTEST_SKIP() << "No CUDA-capable device is available"; }
+  SCOPED_TRACE(filename + ", p = " + std::to_string(p) + ", components = " + std::to_string(components));
+
+  constexpr memory::space gpu = memory::space::gpu;
+  auto mesh_cpu = Mesh<>::load(FEMTO_MESH_DIR + filename);
+  Mesh<gpu> mesh_gpu = copy_to<gpu>(mesh_cpu);
+  Domain<> domain_cpu(mesh_cpu, MeshQuadratureRule(p + 1));
+  Domain<gpu> domain_gpu(mesh_gpu, MeshQuadratureRule(p + 1));
+
+  uint32_t gdim = mesh_cpu.geometry_dimension;
+  nd::array<double, 3, memory::space::cpu> f_cpu = femto::random<3>({total(domain_cpu.num_qpts), components, qshape(f, dq, gdim)});
+  nd::array<double, 3, gpu> f_gpu = nd::copy_to<gpu>(f_cpu);
+  auto phi = op<dq>(BasisFunction<f>(p, components));
+
+  ElementResiduals<memory::space::cpu> er_cpu = element_integrate(f_cpu * phi, DomainWithType<>(type, domain_cpu));
+  ElementResiduals<gpu> er_gpu = element_integrate(f_gpu * phi, DomainWithType<gpu>(type, domain_gpu));
+
+  Residual<f> r_cpu, r_ref;
+  assemble(r_cpu, er_cpu, domain_cpu);
+  r_ref = integrate(f_cpu * phi, DomainWithType<>(type, domain_cpu));
+  EXPECT_EQ(relative_error(r_ref.data, r_cpu.data), 0.0);
+
+  Residual<f, gpu> r_gpu, r_gpu2;
+  assemble(r_gpu, er_gpu, domain_gpu);
+  assemble(r_gpu2, er_gpu, domain_gpu);
+  Residual<f> r_gpu_h = r_gpu, r_gpu2_h = r_gpu2;
+  EXPECT_LT(relative_error(r_cpu.data, r_gpu_h.data), 1.0e-13);
+  uint32_t mismatches = 0;
+  for (uint32_t i = 0; i < r_gpu_h.data.size(); i++) { mismatches += (r_gpu_h.data[i] != r_gpu2_h.data[i]); }
+  EXPECT_EQ(mismatches, 0u);
+}
+
+TEST(AssembleTest, residuals) {
+  for (auto mesh : {"patch_test_tris_and_quads.json", "patch_test_tets_and_hexes.json"}) {
+    for (uint32_t p = 1; p <= 3; p++) {
+      residual_test<H1, GRAD>(mesh, p, 1, SPATIAL);
+      residual_test<H1, VALUE>(mesh, p, 2, ISO);
+    }
+  }
+  for (auto mesh : {"patch_test_tets.json", "patch_test_hexes.json"}) {
+    for (uint32_t p = 1; p <= 2; p++) {
+      residual_test<Hcurl, CURL>(mesh, p, 1, SPATIAL);
+      residual_test<Hcurl, VALUE>(mesh, p, 1, ISO);
+    }
+  }
+}

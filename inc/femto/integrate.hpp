@@ -48,59 +48,6 @@ return_type integrate_stdfunction(std::function< return_type(vec3) > integrand, 
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template < Family family, DerivedQuantity op, memory::space mem_space >
-void integrate_residual(Residual<family, mem_space> & r, FunctionSpace space, const nd::view<const double, 3> f, const Domain<> & domain, const DomainType type);
-
-#ifdef NDARRAY_ENABLE_CUDA
-template < Family family, DerivedQuantity op >
-void integrate_residual(
-  Residual<family, memory::space::gpu> & r,
-  FunctionSpace space,
-  const nd::view<const double, 3, memory::space::gpu> f,
-  const Domain<memory::space::gpu> & domain,
-  const DomainType type);
-#endif
-
-// like the sparse matrix overload below, this returns a writer instead of a
-// Residual, so `r = integrate(...)` refills r rather than allocating a new dof
-// vector per call.  integrand is a two-word handle ({BasisFunctionOp, const
-// array &}) and is captured by value; domain is captured by reference, so the
-// writer must be run in the full-expression that created it.
-template < uint32_t n, memory::space mem_space, memory::space domain_space, DerivedQuantity dq, Family f >
-typename Residual<f, mem_space>::writer integrate_weighted_integrand(
-  const WeightedIntegrand< BasisFunctionOp<dq, f>, nd::array<double, n, mem_space>, void > & integrand,
-  const Domain<domain_space> & domain,
-  const DomainType type) {
-
-  static_assert(
-    (domain_space == memory::space::cpu && mem_space != memory::space::gpu) ||
-    (domain_space == memory::space::gpu && mem_space == memory::space::gpu),
-    "integrand data and domain memory spaces are incompatible"
-  );
-
-  return typename Residual<f, mem_space>::writer([integrand, &domain, type](Residual<f, mem_space> & r) {
-
-    FunctionSpace space = integrand.test.function.space;
-    r.reset(space, domain.mesh);
-
-    uint32_t gdim = domain.geometry_dimension;
-    const nd::array<double, n, mem_space> & qdata = integrand.qdata;
-
-    stack::array<uint32_t, 3> shape3D{
-      qdata.shape[0],
-      space.components,
-      qshape(f, dq, gdim)
-    };
-
-    FEMTO_ASSERT(compatible_shapes(qdata.shape, shape3D), "incompatible array shapes");
-
-    constexpr memory::space view_space = domain_space == memory::space::gpu ? memory::space::gpu : memory::space::cpu;
-    nd::view<const double, 3, view_space> q3D{qdata.data(), shape3D};
-    integrate_residual<f, dq>(r, space, q3D, domain, type);
-
-  });
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace impl
@@ -127,6 +74,83 @@ struct ElementMatrices {
 // domain); it is given that pattern if it has none yet
 template < memory::space mem_space >
 void assemble(sparse_matrix<mem_space> & A, const ElementMatrices<mem_space> & em, const Domain<mem_space> & domain);
+
+// element residuals, the product of element_integrate() for a residual, one
+// array per geometry of the domain: R[g](e, c, I) is component c of the
+// residual of test node I on element e, in the physical (reoriented) basis
+template < memory::space mem_space >
+struct ElementResiduals {
+  GeometryData< nd::array<double, 3, mem_space> > R;
+  FunctionSpace space;
+};
+
+namespace impl {
+
+// r(i, c) += the element residuals of test dof i, gathered with Domain::get()'s
+// dof -> element table in element order (bitwise reproducible, no atomics)
+void assemble_residual(nd::view<double, 2> r, const ElementResiduals<memory::space::cpu> & er, const Domain<> & domain);
+#ifdef NDARRAY_ENABLE_CUDA
+void assemble_residual(nd::view<double, 2, memory::space::gpu> r, const ElementResiduals<memory::space::gpu> & er, const Domain<memory::space::gpu> & domain);
+#endif
+
+} // namespace impl
+
+// r = the element residuals, assembled (r is reshaped to er.space and zeroed)
+template < Family f, memory::space r_space, memory::space mem_space >
+void assemble(Residual<f, r_space> & r, const ElementResiduals<mem_space> & er, const Domain<mem_space> & domain) {
+  r.reset(er.space, domain.mesh);
+  impl::assemble_residual(nd::view<double, 2, mem_space>(r.data.data(), r.data.shape), er, domain);
+}
+
+namespace impl {
+
+// fills `out` with the element residuals of the quadrature data f(q, c, k),
+// reusing its storage when the sizes match
+template < Family family, DerivedQuantity op >
+void element_residuals_into(ElementResiduals<memory::space::cpu> & out, FunctionSpace space, const nd::view<const double, 3> f, const Domain<> & domain, const DomainType type);
+
+#ifdef NDARRAY_ENABLE_CUDA
+template < Family family, DerivedQuantity op >
+void element_residuals_into(ElementResiduals<memory::space::gpu> & out, FunctionSpace space, const nd::view<const double, 3, memory::space::gpu> f, const Domain<memory::space::gpu> & domain, const DomainType type);
+#endif
+
+template < uint32_t n, memory::space mem_space, DerivedQuantity dq, Family f >
+nd::view<const double, 3, (mem_space == memory::space::gpu) ? memory::space::gpu : memory::space::cpu> residual_qdata(
+  const WeightedIntegrand< BasisFunctionOp<dq, f>, nd::array<double, n, mem_space>, void > & integrand, uint32_t gdim) {
+  FunctionSpace space = integrand.test.function.space;
+  const nd::array<double, n, mem_space> & qdata = integrand.qdata;
+  stack::array<uint32_t, 3> shape3D{qdata.shape[0], space.components, qshape(f, dq, gdim)};
+  FEMTO_ASSERT(compatible_shapes(qdata.shape, shape3D), "incompatible array shapes");
+  return {qdata.data(), shape3D};
+}
+
+// like the sparse matrix overload below, this returns a writer instead of a
+// Residual, so `r = integrate(...)` refills r rather than allocating a new dof
+// vector per call.  integrand is a two-word handle ({BasisFunctionOp, const
+// array &}) and is captured by value; domain is captured by reference, so the
+// writer must be run in the full-expression that created it.  Residuals are
+// element residuals, assembled
+template < uint32_t n, memory::space mem_space, memory::space domain_space, DerivedQuantity dq, Family f >
+typename Residual<f, mem_space>::writer integrate_weighted_integrand(
+  const WeightedIntegrand< BasisFunctionOp<dq, f>, nd::array<double, n, mem_space>, void > & integrand,
+  const Domain<domain_space> & domain,
+  const DomainType type) {
+
+  static_assert(
+    (domain_space == memory::space::cpu && mem_space != memory::space::gpu) ||
+    (domain_space == memory::space::gpu && mem_space == memory::space::gpu),
+    "integrand data and domain memory spaces are incompatible"
+  );
+
+  return typename Residual<f, mem_space>::writer([integrand, &domain, type](Residual<f, mem_space> & r) {
+    // see the ponytail note in integrate_sparse_matrix below
+    static thread_local ElementResiduals<domain_space> er;
+    element_residuals_into<f, dq>(er, integrand.test.function.space, residual_qdata(integrand, domain.geometry_dimension), domain, type);
+    assemble(r, er, domain);
+  });
+}
+
+} // namespace impl
 
 namespace impl {
 
@@ -343,6 +367,16 @@ ElementMatrices<mem_space> element_integrate(
   impl::element_matrices_into< test_f, test_dq, trial_f, trial_dq >(em, test_space, q5D, trial_space, d.domain, d.type);
   return em;
 
+}
+
+// the element residuals of integrate(dot(f, phi), d), before assembly
+template < uint32_t n, memory::space mem_space, DerivedQuantity dq, Family f >
+ElementResiduals<mem_space> element_integrate(
+  const WeightedIntegrand< BasisFunctionOp<dq, f>, nd::array<double, n, mem_space>, void > & integrand,
+  const DomainWithType<mem_space> & d) {
+  ElementResiduals<mem_space> er;
+  impl::element_residuals_into<f, dq>(er, integrand.test.function.space, impl::residual_qdata(integrand, d.domain.geometry_dimension), d.domain, d.type);
+  return er;
 }
 
 template < memory::space mem_space, DerivedQuantity test_dq, Family test_f, typename F, DerivedQuantity trial_dq, Family trial_f >

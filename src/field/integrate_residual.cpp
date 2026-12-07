@@ -20,22 +20,21 @@ namespace femto {
 
 namespace impl {
 
-template < Geometry geom, Family family, DerivedQuantity op, memory::space residual_space >
-void batched_integrate_residual(Residual<family, residual_space> & r, 
-                                const Field<Family::H1> & X,
-                                const DomainType type,
-                                nd::view<const double, 3> f_q,
-                                nd::view<const Connection, 2> connectivity,
-                                const nd::view<const int> elements,
-                                const nd::view<const double, 2> xi,
-                                const nd::view<const double, 1> weights,
-                                const Domain<>::AssemblyLUT & table,
-                                nd::array<double, 1, memory::space::cpu> & element_residual_buffer) {
+template < Geometry geom, Family family, DerivedQuantity op >
+void batched_element_residuals(nd::view<double, 3> R,
+                               FunctionSpace space,
+                               const Field<Family::H1> & X,
+                               const DomainType type,
+                               nd::view<const double, 3> f_q,
+                               nd::view<const Connection, 2> connectivity,
+                               const nd::view<const int> elements,
+                               const nd::view<const double, 2> xi,
+                               const nd::view<const double, 1> weights) {
 
   uint32_t num_elements = elements.size();
   if (num_elements == 0) return;
 
-  FiniteElement< geom, family > r_el{r.space.degree};
+  FiniteElement< geom, family > r_el{space.degree};
 
   using input_t = std::conditional< 
     op == DerivedQuantity::VALUE, 
@@ -50,8 +49,7 @@ void batched_integrate_residual(Residual<family, residual_space> & r,
 
   using A_type = decltype(weighted_piola_transformation<family, op>(mat<gdim,gdim>{}));
 
-  uint32_t num_nodes = r.data.shape[0];
-  uint32_t r_components = r.data.shape[1];
+  uint32_t r_components = space.components;
   uint32_t r_nodes_per_element = r_el.num_nodes();
   auto r_shape_fns = [&](){
     if constexpr(op == DerivedQuantity::VALUE) {
@@ -88,14 +86,6 @@ void batched_integrate_residual(Residual<family, residual_space> & r,
   // |       spatial deriv |  ✅  |  ✅   |  ✅  | ✅ |
   // +---------------------+------+-------+------+----+
   const bool need_to_compute_dX_dxi = (type == DomainType::SPATIAL);
-
-  stack::array<uint32_t, 2> element_residual_shape = {num_elements * r_nodes_per_element, r_components};
-  
-  if (element_residual_buffer.sz < nd::product(element_residual_shape)) {
-    element_residual_buffer.resize(nd::product(element_residual_shape));
-  }
-
-  nd::view<double, 2> element_residuals(element_residual_buffer.data(), element_residual_shape);
 
   {
 
@@ -172,7 +162,7 @@ void batched_integrate_residual(Residual<family, residual_space> & r,
           //print(r_e);
 
           for (int j = 0; j < r_nodes_per_element; j++) {
-            element_residuals(i * r_nodes_per_element + j, c) = r_e(j);
+            R(i, c, j) = r_e(j);
           }
 
         }
@@ -182,95 +172,46 @@ void batched_integrate_residual(Residual<family, residual_space> & r,
     });
   }
 
-  {
-    threadpool::block_parallel_for(num_nodes, [&](uint32_t istart, uint32_t iend) {
-
-      std::vector<double> sums(r_components);
-
-      for (uint32_t i = istart; i < iend; i++) {
-        uint32_t begin = table.offsets[i];
-        uint32_t end = table.offsets[i+1];
-
-        for (uint32_t c = 0; c < r_components; c++) {
-          sums[c] = 0.0;
-        }
-
-        for (uint32_t k = begin; k < end; k++) {
-          uint32_t id = table.ids[k];
-          for (uint32_t c = 0; c < r_components; c++) {
-            sums[c] += element_residuals(id, c);
-          }
-        }
-
-        for (uint32_t c = 0; c < r_components; c++) {
-          r.data(i, c) += sums[c];
-        }
-      }
-    });
-  }
 }
 
-template < Family family, DerivedQuantity op, memory::space residual_space >
-void integrate_residual(Residual<family, residual_space> & r, FunctionSpace space, const nd::view<const double, 3> f_q, const Domain<> & domain, const DomainType type) {
-
-  zero(r.data);
+template < Family family, DerivedQuantity op >
+void element_residuals_into(ElementResiduals<memory::space::cpu> & out, FunctionSpace space, const nd::view<const double, 3> f_q, const Domain<> & domain, const DomainType type) {
 
   uint32_t gdim = domain.geometry_dimension;
-
-  static nd::array< double, 1, memory::space::cpu > element_residual_buffer;
+  out.space = space;
 
   uint32_t qoffset = 0;
   foreach_geometry([&](auto geom){
     nd::view<const int> elements = domain.active_elements[geom];
-    if (gdim == dimension(geom) && elements.shape[0] > 0) {
-      nd::view<const double, 2> xi = domain.rule[geom].points;
-      nd::view<const double, 1> weights = domain.rule[geom].weights;
-      nd::view<const Connection, 2> connectivity = domain.mesh[geom];
-
+    uint32_t ne = elements.shape[0];
+    if (gdim == dimension(geom) && ne > 0) {
+      out.R[geom].resize({ne, space.components, FiniteElement<geom, family>{space.degree}.num_nodes()});
       nd::view<const double, 3> integrand_geom = {&f_q(qoffset, 0, 0), {domain.num_qpts[geom], f_q.shape[1], f_q.shape[2]}};
-
-      const Domain<>::AssemblyLUT & table = domain.get(geom, family, space.degree);
-
-      batched_integrate_residual<geom, family, op>(
-        r,
+      batched_element_residuals<geom, family, op>(
+        out.R[geom], space,
         domain.mesh.X,
         type,
         integrand_geom,
-        connectivity, elements,
-        xi, weights,
-        table, element_residual_buffer
-      ); 
+        domain.mesh[geom], elements,
+        domain.rule[geom].points, domain.rule[geom].weights
+      );
     }
     qoffset += domain.num_qpts[geom];
   });
 
 }
 
-////////////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////
+#define INSTANTIATE(family, op) \
+template void element_residuals_into< family, op >(ElementResiduals<memory::space::cpu> &, FunctionSpace, const nd::view<const double, 3>, const Domain<> &, const DomainType);
 
-//template < Family family, memory::space residual_space >
-//void integrate_residual(Residual<residual_space> & r, BasisFunction phi, const nd::view<double, 3> & f_q, const Domain<> & domain, const DomainType type) {
+INSTANTIATE(Family::H1, DerivedQuantity::VALUE)
+INSTANTIATE(Family::H1, DerivedQuantity::GRAD)
+INSTANTIATE(Family::Hcurl, DerivedQuantity::VALUE)
+INSTANTIATE(Family::Hcurl, DerivedQuantity::CURL)
+INSTANTIATE(Family::DG, DerivedQuantity::VALUE)
+INSTANTIATE(Family::DG, DerivedQuantity::GRAD)
 
-#define INSTANTIATE_INTEGRATE_RESIDUAL(mem_space) \
-template void integrate_residual< Family::H1, DerivedQuantity::VALUE, mem_space >(Residual<Family::H1, mem_space>&, FunctionSpace, const nd::view<const double, 3>, const Domain<> &, const DomainType); \
-template void integrate_residual< Family::H1, DerivedQuantity::GRAD, mem_space >(Residual<Family::H1, mem_space>&, FunctionSpace, const nd::view<const double, 3>, const Domain<> &, const DomainType); \
-template void integrate_residual< Family::Hcurl, DerivedQuantity::VALUE, mem_space >(Residual<Family::Hcurl, mem_space>&, FunctionSpace, const nd::view<const double, 3>, const Domain<> &, const DomainType); \
-template void integrate_residual< Family::Hcurl, DerivedQuantity::CURL, mem_space >(Residual<Family::Hcurl, mem_space>&, FunctionSpace, const nd::view<const double, 3>, const Domain<> &, const DomainType); \
-template void integrate_residual< Family::DG, DerivedQuantity::VALUE, mem_space >(Residual<Family::DG, mem_space>&, FunctionSpace, const nd::view<const double, 3>, const Domain<> &, const DomainType); \
-template void integrate_residual< Family::DG, DerivedQuantity::GRAD, mem_space >(Residual<Family::DG, mem_space>&, FunctionSpace, const nd::view<const double, 3>, const Domain<> &, const DomainType);
-
-INSTANTIATE_INTEGRATE_RESIDUAL(memory::space::cpu)
-#ifdef NDARRAY_ENABLE_CUDA
-INSTANTIATE_INTEGRATE_RESIDUAL(memory::UNIFIED)
-#endif
-
-#undef INSTANTIATE_INTEGRATE_RESIDUAL
-
-//template void integrate_residual<DerivedQuantity::DERIVATIVE, 1>(Residual&, BasisFunction, const nd::cpu_array<double, 1> &, const Domain &, const DomainType);
-//template void integrate_residual<DerivedQuantity::DERIVATIVE, 2>(Residual&, BasisFunction, const nd::cpu_array<double, 2> &, const Domain &, const DomainType);
-//template void integrate_residual<DerivedQuantity::DERIVATIVE, 3>(Residual&, BasisFunction, const nd::cpu_array<double, 3> &, const Domain &, const DomainType);
+#undef INSTANTIATE
 
 } // namespace impl
 

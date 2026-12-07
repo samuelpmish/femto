@@ -18,8 +18,6 @@
 
 #ifdef FEMTO_ENABLE_CUDA
 
-#define USE_ATOMICS 0
-#define SHARED_GATHER 0
 
 namespace femto {
 
@@ -109,8 +107,7 @@ template < uint32_t shape_rank,
            bool need_to_compute_dX_dxi,
            bool facet >
 __global__ void batched_integrate_residual_kernel(
-  nd::view<double, 2, memory::space::gpu> r_data,
-  GeometryInfo r_offsets,
+  nd::view<double, 3, memory::space::gpu> R,
   FiniteElement< geom, family > r_el,
   nd::view<const input_type, 2, memory::space::gpu> input_q,
   nd::view<const Connection, 2, memory::space::gpu> connectivity,
@@ -143,10 +140,6 @@ __global__ void batched_integrate_residual_kernel(
   nd::view< Connection, 2 > shr_connectivity((Connection *)(shmem + shmem_offset), {elem_per_block, connectivity.shape[1]});
   shmem_offset += round_up_to_multiple_of_128(shr_connectivity.size() * sizeof(Connection));
 
-#if USE_ATOMICS
-  nd::view< uint32_t, 2 > shr_r_node_ids((uint32_t *)(shmem + shmem_offset), {elem_per_block, r_nodes_per_elem});
-  shmem_offset += round_up_to_multiple_of_128(shr_r_node_ids.size() * sizeof(uint32_t));
-#endif
 
   nd::view< input_type, 2 > shr_input_q((input_type *)(shmem + shmem_offset), {elem_per_block, qpts_per_elem});
   shmem_offset += round_up_to_multiple_of_128(shr_input_q.size() * sizeof(input_type));
@@ -209,11 +202,6 @@ __global__ void batched_integrate_residual_kernel(
     }
     __syncthreads();
 
-#if USE_ATOMICS
-    if (local_tid == 0) {
-      r_el.indices(r_offsets, &shr_connectivity(local_elem_id, 0), &shr_r_node_ids(local_elem_id, 0));
-    }
-#endif
 
     if (local_tid == 0) {
       X_el.indices(X_offsets, &shr_connectivity(local_elem_id, 0), &shr_X_node_ids(local_elem_id, 0));
@@ -240,7 +228,7 @@ __global__ void batched_integrate_residual_kernel(
       __syncthreads();
     }
 
-    uint32_t num_components = r_data.shape[1];
+    uint32_t num_components = R.shape[1];
     for (uint32_t c = 0; c < num_components; c++) {
       for (uint32_t q = local_tid; q < qpts_per_elem; q += local_stride) {
         if constexpr (facet) {
@@ -280,19 +268,11 @@ __global__ void batched_integrate_residual_kernel(
         __syncthreads();
       }
 
-#if USE_ATOMICS
       if (active) {
         for (uint32_t i = local_tid; i < r_nodes_per_elem; i += local_stride) {
-          atomicAdd(&r_data(shr_r_node_ids(local_elem_id, i), c), shr_r_e(local_elem_id, i));
+          R(e, c, i) = shr_r_e(local_elem_id, i);
         }
       }
-#else
-      if (active) {
-        for (uint32_t i = local_tid; i < r_nodes_per_elem; i += local_stride) {
-          r_data(e * r_nodes_per_elem + i, c) = shr_r_e(local_elem_id, i);
-        }
-      }
-#endif
       __syncthreads();
     }
   } else {
@@ -308,14 +288,8 @@ __global__ void batched_integrate_residual_kernel(
     }
     __syncthreads();
 
-#if USE_ATOMICS
-    if (local_tid == 0) {
-      r_el.indices(r_offsets, &shr_connectivity(local_elem_id, 0), &shr_r_node_ids(local_elem_id, 0));
-    }
-    __syncthreads();
-#endif
 
-    uint32_t num_components = r_data.shape[1];
+    uint32_t num_components = R.shape[1];
     for (uint32_t c = 0; c < num_components; c++) {
       for (uint32_t q = local_tid; q < qpts_per_elem; q += local_stride) {
         shr_input_q(local_elem_id, q) = input_q(qpts_per_elem * source_e + q, c);
@@ -349,97 +323,31 @@ __global__ void batched_integrate_residual_kernel(
         __syncthreads();
       }
 
-#if USE_ATOMICS
       if (active) {
         for (uint32_t i = local_tid; i < r_nodes_per_elem; i += local_stride) {
-          atomicAdd(&r_data(shr_r_node_ids(local_elem_id, i), c), shr_r_e(local_elem_id, i));
+          R(e, c, i) = shr_r_e(local_elem_id, i);
         }
       }
-#else
-      if (active) {
-        for (uint32_t i = local_tid; i < r_nodes_per_elem; i += local_stride) {
-          r_data(e * r_nodes_per_elem + i, c) = shr_r_e(local_elem_id, i);
-        }
-      }
-#endif
       __syncthreads();
     }
   }
 }
 
-__global__ void residual_assemble_kernel(nd::view<double, 2, memory::space::gpu> nodal_residuals,
-                                         nd::view<const double, 2, memory::space::gpu> element_residuals,
-                                         nd::view<const uint32_t, 1, memory::space::gpu> offsets,
-                                         nd::view<const uint32_t, 1, memory::space::gpu> ids) {
-
-  uint32_t num_nodes = nodal_residuals.shape[0];
-  uint32_t components = nodal_residuals.shape[1];
-
-  uint32_t i = threadIdx.x + blockIdx.x * blockDim.x;
-  if (i < num_nodes) {
-    uint32_t begin = offsets[i];
-    uint32_t end = offsets[i + 1];
-
-    for (uint32_t c = 0; c < components; c++) {
-      double sum = 0.0;
-      for (uint32_t k = begin; k < end; k++) {
-        uint32_t id = ids[k];
-        sum += element_residuals(id, c);
-      }
-      nodal_residuals(i, c) += sum;
-    }
-  }
-}
-
-__global__ void residual_assemble_kernel_shmem(nd::view<double, 2, memory::space::gpu> nodal_residuals,
-                                               nd::view<const double, 2, memory::space::gpu> element_residuals,
-                                               nd::view<const uint32_t, 1, memory::space::gpu> offsets,
-                                               nd::view<const uint32_t, 1, memory::space::gpu> ids) {
-
-  uint32_t num_nodes = nodal_residuals.shape[0];
-  uint32_t components = nodal_residuals.shape[1];
-
-  extern __shared__ double shr_buffer[];
-  nd::view< double, 2 > shr_nodal_residuals(shr_buffer, {blockDim.x, components});
-
-  uint32_t i = threadIdx.x + blockIdx.x * blockDim.x;
-  if (i < num_nodes) {
-    uint32_t begin = offsets[i];
-    uint32_t end = offsets[i + 1];
-
-    for (uint32_t c = 0; c < components; c++) {
-      double sum = 0.0;
-      for (uint32_t k = begin; k < end; k++) {
-        uint32_t id = ids[k];
-        sum += element_residuals(id, c);
-      }
-      shr_nodal_residuals(threadIdx.x, c) = sum;
-    }
-    __syncthreads();
-
-    uint32_t active_threads = min(blockDim.x, num_nodes - blockIdx.x * blockDim.x);
-    for (uint32_t j = threadIdx.x; j < components * active_threads; j += active_threads) {
-      nodal_residuals[components * blockIdx.x * blockDim.x + j] += shr_nodal_residuals[j];
-    }
-  }
-}
-
-template < Geometry geom, Family family, DerivedQuantity op, memory::space residual_space >
-void batched_integrate_residual_cuda(Residual<family, residual_space> & r,
+template < Geometry geom, Family family, DerivedQuantity op >
+void batched_element_residuals_cuda(nd::view<double, 3, memory::space::gpu> R,
+                                     FunctionSpace space,
                                      const Field<Family::H1, memory::space::gpu> & X,
                                      const DomainType type,
                                      nd::view<const double, 3, memory::space::gpu> f_q,
                                      nd::view<const Connection, 2, memory::space::gpu> connectivity,
                                      const nd::view<const int, 1, memory::space::gpu> elements,
                                      const nd::view<const double, 2> xi,
-                                     const nd::view<const double, 1> weights,
-                                     const Domain<memory::space::gpu>::AssemblyLUT & table,
-                                     nd::array<double, 1, memory::space::gpu> & element_residual_buffer) {
+                                     const nd::view<const double, 1> weights) {
 
   uint32_t num_elements = elements.size();
   if (num_elements == 0) return;
 
-  FiniteElement< geom, family > r_el{r.space.degree};
+  FiniteElement< geom, family > r_el{space.degree};
 
   using input_t = std::conditional_t<
     op == DerivedQuantity::VALUE,
@@ -457,8 +365,6 @@ void batched_integrate_residual_cuda(Residual<family, residual_space> & r,
   const uint32_t dX_dxi_bytes = facet ? sizeof(mat<gdim + 1, gdim>) : sizeof(mat<gdim, gdim>);
 
   uint32_t qpts_per_element = impl::qpe<geom>(xi.shape[0]);
-  uint32_t num_nodes = r.data.shape[0];
-  uint32_t components = r.data.shape[1];
   uint32_t r_nodes_per_element = r_el.num_nodes();
 
   auto r_shape_fns = [&]() {
@@ -488,15 +394,12 @@ void batched_integrate_residual_cuda(Residual<family, residual_space> & r,
   uint32_t r_scratch_size = r_el.batch_interpolation_scratch_space(xi);
   uint32_t X_scratch_size = X_el.batch_interpolation_scratch_space(xi);
 
-  uint32_t elem_per_block = elements_per_block(geom, family, r.space.degree);
+  uint32_t elem_per_block = elements_per_block(geom, family, space.degree);
   elem_per_block = std::max(1u, elem_per_block);
 
   auto base_shmem_size = [&]() {
     uint32_t shmem_size = 0;
     shmem_size += round_up_to_multiple_of_128(elem_per_block * connectivity.shape[1] * sizeof(Connection));
-#if USE_ATOMICS
-    shmem_size += round_up_to_multiple_of_128(elem_per_block * r_nodes_per_element * sizeof(uint32_t));
-#endif
     shmem_size += round_up_to_multiple_of_128(elem_per_block * qpts_per_element * sizeof(input_t));
     shmem_size += round_up_to_multiple_of_128(elem_per_block * r_nodes_per_element * sizeof(double));
     shmem_size += round_up_to_multiple_of_128(elem_per_block * r_scratch_size * sizeof(double));
@@ -540,54 +443,6 @@ void batched_integrate_residual_cuda(Residual<family, residual_space> & r,
   dim3 block_size = {threads_per_element, 1, elem_per_block};
   uint32_t grid_size = (num_elements + elem_per_block - 1) / elem_per_block;
 
-#if USE_ATOMICS
-  {
-    if (type == DomainType::SPATIAL) {
-      batched_integrate_residual_kernel<r_shape_rank, X_shape_rank, geom, family, op, input_t, true, false><<<grid_size, block_size, spatial_shmem_size()>>>(
-        r.data,
-        r.offsets,
-        r_el,
-        input_q,
-        connectivity,
-        elements,
-        r_shape_fns_device,
-        X_el,
-        X.offsets,
-        X.data,
-        X_shape_fns_device,
-        qpts_per_element,
-        r_scratch_size,
-        X_scratch_size
-      );
-    } else {
-      batched_integrate_residual_kernel<r_shape_rank, X_shape_rank, geom, family, op, input_t, false, false><<<grid_size, block_size, base_shmem_size()>>>(
-        r.data,
-        r.offsets,
-        r_el,
-        input_q,
-        connectivity,
-        elements,
-        r_shape_fns_device,
-        X_el,
-        X.offsets,
-        X.data,
-        X_shape_fns_device,
-        qpts_per_element,
-        r_scratch_size,
-        X_scratch_size
-      );
-    }
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
-  }
-#else
-  stack::array<uint32_t, 2> element_residual_shape = {num_elements * r_nodes_per_element, components};
-
-  if (element_residual_buffer.sz < nd::product(element_residual_shape)) {
-    element_residual_buffer.resize(nd::product(element_residual_shape));
-  }
-
-  nd::view<double, 2, memory::space::gpu> element_residuals(element_residual_buffer.data(), element_residual_shape);
 
   {
     auto launch = [&](auto spatial, auto facet_) {
@@ -595,8 +450,7 @@ void batched_integrate_residual_cuda(Residual<family, residual_space> & r,
       constexpr bool is_facet = decltype(facet_)::value;
       uint32_t shmem = is_spatial ? spatial_shmem_size() : base_shmem_size();
       batched_integrate_residual_kernel<r_shape_rank, X_shape_rank, geom, family, op, input_t, is_spatial, is_facet><<<grid_size, block_size, shmem>>>(
-        element_residuals,
-        r.offsets,
+        R,
         r_el,
         input_q,
         connectivity,
@@ -629,96 +483,54 @@ void batched_integrate_residual_cuda(Residual<family, residual_space> & r,
     CUDA_CHECK(cudaDeviceSynchronize());
   }
 
-#if SHARED_GATHER
-  {
-    uint32_t assemble_block_size = 128;
-    uint32_t assemble_grid_size = (num_nodes + assemble_block_size - 1) / assemble_block_size;
-    uint32_t shmem = assemble_block_size * components * sizeof(double);
-    residual_assemble_kernel_shmem<<<assemble_grid_size, assemble_block_size, shmem>>>(
-      r.data,
-      element_residuals,
-      table.offsets,
-      table.ids
-    );
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
-  }
-#else
-  {
-    uint32_t assemble_block_size = 128;
-    uint32_t assemble_grid_size = (num_nodes + assemble_block_size - 1) / assemble_block_size;
-    residual_assemble_kernel<<<assemble_grid_size, assemble_block_size>>>(
-      r.data,
-      element_residuals,
-      table.offsets,
-      table.ids
-    );
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
-  }
-#endif
-
-#endif
 }
 
 template < Family family, DerivedQuantity op >
-void integrate_residual(Residual<family, memory::space::gpu> & r,
-                        FunctionSpace space,
-                        const nd::view<const double, 3, memory::space::gpu> f_q,
-                        const Domain<memory::space::gpu> & domain,
-                        const DomainType type) {
-
-  zero(r.data);
+void element_residuals_into(ElementResiduals<memory::space::gpu> & out,
+                            FunctionSpace space,
+                            const nd::view<const double, 3, memory::space::gpu> f_q,
+                            const Domain<memory::space::gpu> & domain,
+                            const DomainType type) {
 
   uint32_t gdim = domain.geometry_dimension;
-
-  static nd::array< double, 1, memory::space::gpu > element_residual_buffer;
+  out.space = space;
 
   uint32_t qoffset = 0;
   foreach_geometry([&](auto geom) {
     nd::view<const int, 1, memory::space::gpu> elements = domain.active_elements[geom];
-    if (gdim == dimension(geom) && elements.shape[0] > 0) {
-      nd::view<const double, 2> xi = domain.rule[geom].points;
-      nd::view<const double, 1> weights = domain.rule[geom].weights;
-      nd::view<const Connection, 2, memory::space::gpu> connectivity = domain.mesh[geom];
-
+    uint32_t ne = elements.shape[0];
+    if (gdim == dimension(geom) && ne > 0) {
+      out.R[geom].resize({ne, space.components, FiniteElement<geom, family>{space.degree}.num_nodes()});
       nd::view<const double, 3, memory::space::gpu> integrand_geom = {&f_q(qoffset, 0, 0), {domain.num_qpts[geom], f_q.shape[1], f_q.shape[2]}};
-
-      const Domain<memory::space::gpu>::AssemblyLUT & table = domain.get(geom, family, space.degree);
-
-      batched_integrate_residual_cuda<geom, family, op>(
-        r,
+      batched_element_residuals_cuda<geom, family, op>(
+        out.R[geom], space,
         domain.mesh.X,
         type,
         integrand_geom,
-        connectivity,
-        elements,
-        xi,
-        weights,
-        table,
-        element_residual_buffer
+        domain.mesh[geom], elements,
+        domain.rule[geom].points, domain.rule[geom].weights
       );
     }
     qoffset += domain.num_qpts[geom];
   });
 }
 
-#define INSTANTIATE_INTEGRATE_RESIDUAL(family, op) \
-template void integrate_residual< family, op >( \
-  Residual<family, memory::space::gpu> &, \
+#define INSTANTIATE(family, op) \
+template void element_residuals_into< family, op >( \
+  ElementResiduals<memory::space::gpu> &, \
   FunctionSpace, \
   const nd::view<const double, 3, memory::space::gpu>, \
   const Domain<memory::space::gpu> &, \
   const DomainType);
 
-INSTANTIATE_INTEGRATE_RESIDUAL(Family::H1, DerivedQuantity::VALUE)
-INSTANTIATE_INTEGRATE_RESIDUAL(Family::H1, DerivedQuantity::GRAD)
-INSTANTIATE_INTEGRATE_RESIDUAL(Family::Hcurl, DerivedQuantity::VALUE)
-INSTANTIATE_INTEGRATE_RESIDUAL(Family::Hcurl, DerivedQuantity::CURL)
-INSTANTIATE_INTEGRATE_RESIDUAL(Family::DG, DerivedQuantity::VALUE)
-INSTANTIATE_INTEGRATE_RESIDUAL(Family::DG, DerivedQuantity::GRAD)
+INSTANTIATE(Family::H1, DerivedQuantity::VALUE)
+INSTANTIATE(Family::H1, DerivedQuantity::GRAD)
+INSTANTIATE(Family::Hcurl, DerivedQuantity::VALUE)
+INSTANTIATE(Family::Hcurl, DerivedQuantity::CURL)
+INSTANTIATE(Family::DG, DerivedQuantity::VALUE)
+INSTANTIATE(Family::DG, DerivedQuantity::GRAD)
 
-#undef INSTANTIATE_INTEGRATE_RESIDUAL
+#undef INSTANTIATE
 
 } // namespace impl
 

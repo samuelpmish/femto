@@ -64,6 +64,29 @@ __global__ void assemble_kernel(nd::view<double, 1, memory::space::gpu> values,
   }
 }
 
+// one thread per (test dof, component) of the residual
+__global__ void assemble_residual_kernel(nd::view<double, 2, memory::space::gpu> r,
+                                         nd::view<const double, 3, memory::space::gpu> R,
+                                         nd::view<const uint32_t, 1, memory::space::gpu> lut_offsets,
+                                         nd::view<const uint32_t, 1, memory::space::gpu> lut_ids) {
+  uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  uint32_t components = r.shape[1];
+  if (i < r.shape[0] * components) {
+    uint32_t node = i / components;
+    uint32_t c = i % components;
+    r(node, c) += gather_residual<memory::space::gpu>(node, c, R, lut_offsets, lut_ids);
+  }
+}
+
+void assemble_residual(nd::view<double, 2, memory::space::gpu> r, const ElementResiduals<memory::space::gpu> & er, const Domain<memory::space::gpu> & domain) {
+  assemble_residual_by_geometry(er, domain, [&](auto R, const Domain<memory::space::gpu>::AssemblyLUT & lut) {
+    uint32_t n = r.shape[0] * r.shape[1];
+    assemble_residual_kernel<<<(n + 255) / 256, 256>>>(r, R, lut.offsets, lut.ids);
+    CUDA_CHECK(cudaGetLastError());
+  });
+  CUDA_CHECK(cudaDeviceSynchronize());
+}
+
 } // namespace impl
 
 template <>

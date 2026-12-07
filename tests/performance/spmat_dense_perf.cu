@@ -181,12 +181,16 @@ int main(int argc, char * argv[]) {
     nd::array<double, 3, gpu> g = evaluate(grad(u), dwt);
     nd::array<double, 3, gpu> C; forall(PoissonJacV{}, g, dX_dxi_q, C);
     run_pair<Family::H1>(label.c_str(), dot(grad(psi), C, grad(phi)), dwt, nelem, nodes, 1, reps);
+    Residual<Family::H1, gpu> r;
+    printf("RESIDUAL,%s,ms,%.4f\n", label.c_str(), bench([&]() { r = integrate(dot(g, grad(phi)), dwt); }, reps));
   } else if (prob == "elasticity") {
     Field u = create_field<Family::H1>(mesh, uint32_t(order), ncomp);
     BasisFunction psi(u), phi(u);
     nd::array<double, 3, gpu> g = evaluate(grad(u), dwt);
     nd::array<double, 5, gpu> C; forall(ElasticityJacV{}, g, dX_dxi_q, C);
     run_pair<Family::H1>(label.c_str(), dot(grad(psi), C, grad(phi)), dwt, nelem, nodes, 3, reps);
+    Residual<Family::H1, gpu> r;
+    printf("RESIDUAL,%s,ms,%.4f\n", label.c_str(), bench([&]() { r = integrate(dot(g, grad(phi)), dwt); }, reps));
   } else if (prob == "neohookean") {
     // the stiffness from the stored dP/dF (81 values per point) against the
     // tangent action (10), on a spatial domain
@@ -222,6 +226,8 @@ int main(int argc, char * argv[]) {
     nd::array<double, 3, gpu> Cm; forall(MassJacV{}, E, dX_dxi_q, Cm);
     run_pair<Family::Hcurl>((label + "_curlcurl").c_str(), dot(curl(psi), Cc, curl(phi)), dwt, nelem, nodes, 1, reps);
     run_pair<Family::Hcurl>((label + "_mass").c_str(), dot(psi, Cm, phi), dwt, nelem, nodes, 1, reps);
+    Residual<Family::Hcurl, gpu> r;
+    printf("RESIDUAL,%s,ms,%.4f\n", (label + "_curl").c_str(), bench([&]() { r = integrate(dot(B, curl(phi)), dwt); }, reps));
   }
   return 0;
 }

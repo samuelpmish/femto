@@ -4,8 +4,9 @@
 
 #pragma once
 
-// Deterministic assembly of element matrices into a CSR matrix, shared by the
-// cpu (assemble.cpp) and gpu (assemble.cu) drivers.  The work is split by CSR
+// Deterministic assembly of element matrices into a CSR matrix (and of
+// element residuals into a residual vector, at the end), shared by the cpu
+// (assemble.cpp) and gpu (assemble.cu) drivers.  The work is split by CSR
 // row: one worker owns a row, and walks its test dof's (element, local node)
 // list from Domain::get() in element order, adding row I of each element
 // matrix into it.  No two workers write the same row, so there are no atomics,
@@ -86,6 +87,34 @@ void assemble_by_geometry(sparse_matrix<mem> & A, const ElementMatrices<mem> & e
       FEMTO_ASSERT(em.K[geom].shape[0] == ne && em.trial_ids[geom].shape[0] == ne, "assemble: element matrices do not match the domain");
       const typename Domain<mem>::AssemblyLUT & lut = domain.get(geom, em.test_space.family, em.test_space.degree);
       run(uint32_t(lut.offsets.size() - 1) * em.test_space.components, nd::view<const double, 3, mem>(em.K[geom]), nd::view<const uint32_t, 2, mem>(em.trial_ids[geom]), lut);
+    }
+  });
+}
+
+// the element residuals of test dof `node`, component c, summed in the order
+// Domain::get() lists its (element, local node) entries
+template < memory::space mem >
+HOSTDEV double gather_residual(uint32_t node, uint32_t c,
+                               nd::view<const double, 3, mem> R,
+                               nd::view<const uint32_t, 1, mem> lut_offsets,
+                               nd::view<const uint32_t, 1, mem> lut_ids) {
+  const uint32_t NN = R.shape[2];
+  double sum = 0.0;
+  for (uint32_t k = lut_offsets[node]; k < lut_offsets[node + 1]; k++) {
+    sum += R(lut_ids[k] / NN, c, lut_ids[k] % NN);
+  }
+  return sum;
+}
+
+// calls run(R[geom], lut) once per geometry of the domain
+template < memory::space mem, typename callable >
+void assemble_residual_by_geometry(const ElementResiduals<mem> & er, const Domain<mem> & domain, const callable & run) {
+  uint32_t gdim = domain.geometry_dimension;
+  foreach_geometry([&](auto geom) {
+    uint32_t ne = domain.active_elements[geom].size();
+    if (gdim == dimension(geom) && ne > 0) {
+      FEMTO_ASSERT(er.R[geom].shape[0] == ne, "assemble: element residuals do not match the domain");
+      run(nd::view<const double, 3, mem>(er.R[geom]), domain.get(geom, er.space.family, er.space.degree));
     }
   });
 }
