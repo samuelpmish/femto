@@ -76,7 +76,12 @@ template < memory::space mem, typename callable >
 void assemble_by_geometry(sparse_matrix<mem> & A, const ElementMatrices<mem> & em, const Domain<mem> & domain, const callable & run) {
 
   if (A.nnz == 0) {
+    // keeping what was declared about A (see integrate())
+    Symmetry symmetry = A.symmetry;
+    Definiteness definiteness = A.definiteness;
     A = blank_sparse_matrix(em.test_space, em.trial_space, domain);
+    A.symmetry = symmetry;
+    A.definiteness = definiteness;
   }
 
   uint32_t gdim = domain.geometry_dimension;

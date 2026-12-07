@@ -137,8 +137,10 @@ static void run_pair(const char * label, const WeightedIntegrand<BasisFunctionOp
   for (size_t k = 0; k < Kh.nnz; k++) { double d = Ah.values[k] - Kh.values[k]; num += d * d; den += Kh.values[k] * Kh.values[k]; }
   // the same form declared self-adjoint (every problem here has a symmetric tangent)
   if constexpr (test_dq == trial_dq) {
-    sparse_matrix<memory::space::gpu> S = integrate(symmetric(integrand), dwt);
-    double t_sym = bench([&]() { S = integrate(symmetric(integrand), dwt); }, reps);
+    sparse_matrix<memory::space::gpu> S;
+    S.symmetry = Symmetry::Symmetric;
+    S = integrate(integrand, dwt);
+    double t_sym = bench([&]() { S = integrate(integrand, dwt); }, reps);
     double t_sym_element = bench([&]() {
       femto::impl::element_matrices_into<family, test_dq, family, trial_dq>(em, phi, q5D, psi, dwt.domain, dwt.type, true);
     }, reps);

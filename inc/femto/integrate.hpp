@@ -208,12 +208,18 @@ template < DerivedQuantity test_dq, Family test_f, typename T2, DerivedQuantity 
 std::function< void(femto::sparse_matrix<mem_space>&) > integrate_weighted_integrand(
   const WeightedIntegrand< BasisFunctionOp<test_dq, test_f>, T2, BasisFunctionOp<trial_dq, trial_f> > & integrand,
   const Domain<mem_space> & domain,
-  const DomainType type,
-  const bool symmetric = false) {
+  const DomainType type) {
   auto tangent = tangent_of(integrand, domain.geometry_dimension);
   FunctionSpace phi = integrand.test.function.space;
   FunctionSpace psi = integrand.trial.function.space;
-  return [&domain, phi, tangent, psi, type, symmetric](femto::sparse_matrix<mem_space> & A) {
+  return [&domain, phi, tangent, psi, type](femto::sparse_matrix<mem_space> & A) {
+    // a matrix declared symmetric (A.symmetry, set before integrating into
+    // it) forms only half of each element matrix: that takes the same basis
+    // function and operator on both sides (checked) and a symmetric tangent,
+    // C(q, ci, k, cj, m) == C(q, cj, m, ci, k) (promised, not checked)
+    const bool symmetric = (A.symmetry != Symmetry::Unsymmetric);
+    FEMTO_ASSERT(!symmetric || (test_dq == trial_dq && test_f == trial_f && phi == psi),
+                 "a matrix declared symmetric needs the same basis function and operator on both sides");
     // ponytail: one scratch per thread and memory space, reused by every
     // integrate() so a refill does not allocate (and zero) the element
     // matrices again; it stays allocated at the size of the largest matrix
@@ -222,16 +228,7 @@ std::function< void(femto::sparse_matrix<mem_space>&) > integrate_weighted_integ
     static thread_local ElementMatrices<mem_space> em;
     element_matrices_into<test_f, test_dq, trial_f, trial_dq>(em, phi, tangent, psi, domain, type, symmetric);
     assemble(A, em, domain);
-    if (symmetric) { A.symmetry = Symmetry::Symmetric; }
   };
-}
-
-template < typename T, memory::space mem_space >
-std::function< void(femto::sparse_matrix<mem_space>&) > integrate_weighted_integrand(
-  const SymmetricOnly<T> & integrand,
-  const Domain<mem_space> & domain,
-  const DomainType type) {
-  return integrate_weighted_integrand(static_cast<const T &>(integrand), domain, type, true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -329,11 +326,6 @@ ElementMatrices<mem_space> element_integrate(
   impl::element_matrices_into< test_f, test_dq, trial_f, trial_dq >(em, integrand.test.function.space, impl::tangent_of(integrand, d.domain.geometry_dimension),
                                                                      integrand.trial.function.space, d.domain, d.type, symmetric);
   return em;
-}
-
-template < typename T, memory::space mem_space >
-ElementMatrices<mem_space> element_integrate(const SymmetricOnly<T> & integrand, const DomainWithType<mem_space> & d) {
-  return element_integrate(static_cast<const T &>(integrand), d, true);
 }
 
 // the element residuals of integrate(dot(f, phi), d), before assembly

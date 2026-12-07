@@ -84,9 +84,4 @@ struct is_a_weighted_integrand < DiagonalOnly< WeightedIntegrand< T1, T2, T3 > >
   static constexpr bool value = true;
 };
 
-template < typename T1, typename T2, typename T3 >
-struct is_a_weighted_integrand < SymmetricOnly< WeightedIntegrand< T1, T2, T3 > > >{
-  static constexpr bool value = true;
-};
-
 }

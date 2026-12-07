@@ -70,8 +70,10 @@ int main(int argc, char * argv[]) {
   double t_residual = best_ms([&]() { r = integrate(dot(f, grad(phi)), iso); }, reps);
 
   // the same form declared self-adjoint
-  sparse_matrix<> S = integrate(symmetric(integrand), iso);
-  double t_sym = best_ms([&]() { S = integrate(symmetric(integrand), iso); }, reps);
+  sparse_matrix<> S;
+  S.symmetry = Symmetry::Symmetric;
+  S = integrate(integrand, iso);
+  double t_sym = best_ms([&]() { S = integrate(integrand, iso); }, reps);
   double t_sym_element = best_ms([&]() {
     femto::impl::element_matrices_into<Family::H1, DerivedQuantity::GRAD, Family::H1, DerivedQuantity::GRAD>(em, phi.space, C5, phi.space, domain, DomainType::ISOPARAMETRIC, true);
   }, reps);

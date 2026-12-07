@@ -165,8 +165,9 @@ TEST(AssembleTest, residuals) {
   }
 }
 
-// integrate(symmetric(dot(op(phi), C, op(phi)))) == integrate(dot(...)) for a
-// symmetric C, from half of each element matrix
+// integrating dot(op(phi), C, op(phi)) with a symmetric C into a matrix
+// declared symmetric (from half of each element matrix) gives the same values
+// as into an unsymmetric one, and keeps the declaration
 template < Family f, DerivedQuantity dq >
 void symmetric_test(std::string filename, uint32_t p, uint32_t components, DomainType type) {
   if (!cuda_device_available()) { GTEST_SKIP() << "No CUDA-capable device is available"; }
@@ -193,9 +194,13 @@ void symmetric_test(std::string filename, uint32_t p, uint32_t components, Domai
   auto phi = op<dq>(BasisFunction<f>(p, components));
 
   sparse_matrix<> K = integrate(dot(phi, C, phi), d_cpu);
-  sparse_matrix<> S = integrate(symmetric(dot(phi, C, phi)), d_cpu);
+  sparse_matrix<> S;
+  S.symmetry = Symmetry::Symmetric;
+  S = integrate(dot(phi, C, phi), d_cpu);
   sparse_matrix<gpu> K_gpu = integrate(dot(phi, C_gpu, phi), d_gpu);
-  sparse_matrix<gpu> S_gpu = integrate(symmetric(dot(phi, C_gpu, phi)), d_gpu);
+  sparse_matrix<gpu> S_gpu;
+  S_gpu.symmetry = Symmetry::Symmetric;
+  S_gpu = integrate(dot(phi, C_gpu, phi), d_gpu);
   sparse_matrix<> K_gpu_h = K_gpu, S_gpu_h = S_gpu;
 
   EXPECT_LT(relative_error(K.values, S.values), 1.0e-14);
@@ -203,8 +208,8 @@ void symmetric_test(std::string filename, uint32_t p, uint32_t components, Domai
   EXPECT_TRUE(S.symmetry == Symmetry::Symmetric && S_gpu_h.symmetry == Symmetry::Symmetric);
   EXPECT_TRUE(K.symmetry == Symmetry::Unsymmetric);
 
-  // element_integrate(symmetric(...)) + assemble() gives the same matrix
-  ElementMatrices<gpu> em = element_integrate(symmetric(dot(phi, C_gpu, phi)), d_gpu);
+  // element_integrate(..., symmetric) + assemble() gives the same matrix
+  ElementMatrices<gpu> em = element_integrate(dot(phi, C_gpu, phi), d_gpu, true);
   sparse_matrix<gpu> A_gpu;
   assemble(A_gpu, em, domain_gpu);
   sparse_matrix<> A_gpu_h = A_gpu;
