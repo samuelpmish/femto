@@ -14,17 +14,6 @@
 
 namespace femto {
 
-namespace {
-  // measured default: staging the (small, read-only, heavily reused) test
-  // tables in shared memory costs more in occupancy and copy overhead than the
-  // L1/read-only cache costs in misses -- up to 2.8x on high-order simplices.
-  // See the TestShapeMode comment for the alternatives.
-  TestShapeMode g_test_shape_mode = TestShapeMode::MinimalGlobal;
-}
-
-TestShapeMode get_test_shape_mode() { return g_test_shape_mode; }
-void set_test_shape_mode(TestShapeMode mode) { g_test_shape_mode = mode; }
-
 uint32_t elements_per_block(Geometry geom, Family family, int p) {
 
   uint32_t gid = uint32_t(geom);

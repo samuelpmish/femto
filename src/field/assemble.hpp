@@ -69,15 +69,14 @@ HOSTDEV void assemble_row(uint32_t row, uint32_t first, uint32_t stride, uint32_
   }
 }
 
-// zeroes A (allocating its pattern if needed), then calls
-// run(num_rows, K[geom], trial_ids[geom], lut) once per geometry
+// gives A the pattern of em's spaces if it has none yet, then calls
+// run(num_rows, K[geom], trial_ids[geom], lut) once per geometry (the drivers
+// zero A first)
 template < memory::space mem, typename callable >
 void assemble_by_geometry(sparse_matrix<mem> & A, const ElementMatrices<mem> & em, const Domain<mem> & domain, const callable & run) {
 
   if (A.nnz == 0) {
     A = blank_sparse_matrix(em.test_space, em.trial_space, domain);
-  } else {
-    zero(A.values);
   }
 
   uint32_t gdim = domain.geometry_dimension;

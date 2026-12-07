@@ -4,15 +4,15 @@
 
 #pragma once
 
-// Element matrices on the cpu, by columns: column (J, cj) of an element matrix
-// is the residual of the flux that trial function J (in component cj)
-// produces, so for each one the tangent is applied to psi_J at every
-// quadrature point (apply_column, femto/impl/tangent.hpp) and the resulting
-// fluxes are integrated against the test basis with the element's own
-// integrate_flux / integrate_source, sum-factorized on tensor-product
-// elements.  Working by columns rather than rows is what lets the tangent be
-// given as an action (it maps trial derivatives to fluxes) as well as a stored
-// array.
+// Element matrices on the cpu.  Both contractions apply the tangent to trial
+// functions (apply_column, femto/impl/tangent.hpp), which is what lets it be
+// given as an action as well as a stored array:
+//   - by columns: column (J, cj) of an element matrix is the residual of the
+//     flux trial function J (in component cj) produces, integrated against
+//     the test basis with the element's own integrate_flux /
+//     integrate_source, sum-factorized on tensor-product elements,
+//   - by (I, J) pairs: DB_J(q) for every trial function, then
+//     K(I, J) = sum_q w_q phi_I(q) . DB_J(q), as on the gpu.
 
 #include "femto/impl/common.hpp"
 #include "femto/impl/tangent.hpp"
@@ -21,6 +21,8 @@
 #include "femto/domain.hpp"
 #include "femto/assert.hpp"
 #include "femto/threadpool.hpp"
+
+#include <algorithm>
 
 namespace femto {
 
@@ -89,6 +91,20 @@ void batched_element_matrices(nd::view<double, 3> K_e,
   constexpr uint32_t trial_shape_rank = array_rank<decltype(trial_shape_fns)>::value;
   nd::view<double, trial_shape_rank> psi_table(trial_shape_fns.data(), trial_shape_fns.shape);
 
+  // test functions in the same minimal-table form, for the dense pair contraction
+  auto test_shape_fns = evaluate_test_shape_functions<geom, test_family, test_op>(test_el, xi);
+  constexpr uint32_t test_shape_rank = array_rank<decltype(test_shape_fns)>::value;
+  nd::view<double, test_shape_rank> phi_table(test_shape_fns.data(), test_shape_fns.shape);
+
+  // two contractions, chosen by measurement (femto_ball tets, cube hexes, 32
+  // threads): dense (I, J) pairs, K = sum_q phi_I . DB_J, do least overhead
+  // per flop -- 3x faster than columns on p1 hex elasticity, 1.2x on p2
+  // vector problems -- while columns integrated by the element's own
+  // (sum-factorized, on quads / hexes) integrate_flux / integrate_source do
+  // fewest flops: 1.8x faster on p3 hexes, 1.2x on scalar p2 tets
+  const uint32_t degree = std::max(test_space.degree, trial_space.degree);
+  const bool dense_pairs = (degree <= 1) || (degree == 2 && NCt * NCu > 1);
+
   // number of quadrature points per direction, for the tensor-product tables
   uint32_t q1D = 1;
   if constexpr (geom == Geometry::Quadrilateral) {
@@ -120,6 +136,16 @@ void batched_element_matrices(nd::view<double, 3> K_e,
     nd::array<int8_t, 1, memory::space::cpu> transformation({NNu});
     nd::array<double, 1, memory::space::cpu> r_e({NNt});
 
+    // dense pair contraction: weighted reoriented test shapes phi(q, I) and
+    // DB(q, ci * NCu + cj, J) = column cj of the tangent applied to psi_J
+    nd::array<int8_t, 1, memory::space::cpu> test_transformation({NNt});
+    nd::array<vec<tq>, 2, memory::space::cpu> phi;
+    nd::array<vec<tq>, 3, memory::space::cpu> DB;
+    if (dense_pairs) {
+      phi.resize({qpts_per_element, NNt});
+      DB.resize({qpts_per_element, NCt * NCu, NNu});
+    }
+
     if (spatial) {
       trialA_q.resize({qpts_per_element});
       testA_q.resize({qpts_per_element});
@@ -149,6 +175,50 @@ void batched_element_matrices(nd::view<double, 3> K_e,
 
       if constexpr (is_vector_valued(trial_family)) {
         trial_el.reorient(TransformationType::TransposePhysicalToParent, conn, transformation.data());
+      }
+
+      if (dense_pairs) {
+        if constexpr (is_vector_valued(test_family)) {
+          test_el.reorient(TransformationType::TransposePhysicalToParent, conn, test_transformation.data());
+        }
+
+        for (uint32_t q = 0; q < qpts_per_element; q++) {
+          double w = integration_weight<geom>(q, weights);
+          for (uint32_t I = 0; I < NNt; I++) {
+            phi(q, I) = load_reoriented_test_shape<geom, test_family, test_op, tq>(
+              phi_table, test_space.degree, q1D, q, I, test_transformation[I]) * w;
+          }
+          for (uint32_t J = 0; J < NNu; J++) {
+            vec<uq> psi = load_reoriented_test_shape<geom, trial_family, trial_op, uq>(
+              psi_table, trial_space.degree, q1D, q, J, transformation[J]);
+            if (spatial) { psi = right_multiply(psi, trialA_q[q]); }
+            for (uint32_t cj = 0; cj < NCu; cj++) {
+              apply_column<tq, uq>(tangent, qoffset + e * qpts_per_element + q, cj, psi, column.data());
+              for (uint32_t ci = 0; ci < NCt; ci++) {
+                DB(q, ci * NCu + cj, J) = spatial ? left_multiply(testA_q[q], column[ci]) : column[ci];
+              }
+            }
+          }
+        }
+
+        // K(I, J) = sum_q phi_I(q) . DB_J(q), one row at a time so the
+        // innermost loop runs over J, contiguous in both DB and K_e
+        for (uint32_t c = 0; c < NCt * NCu; c++) {
+          for (uint32_t I = 0; I < NNt; I++) {
+            double * row = &K_e(e, c, I * NNu);
+            for (uint32_t J = 0; J < NNu; J++) { row[J] = 0.0; }
+            for (uint32_t q = 0; q < qpts_per_element; q++) {
+              const vec<tq> p = phi(q, I);
+              const vec<tq> * db = &DB(q, c, 0);
+              for (uint32_t J = 0; J < NNu; J++) {
+                double s = 0.0;
+                for (uint32_t k = 0; k < tq; k++) { s += p[k] * db[J][k]; }
+                row[J] += s;
+              }
+            }
+          }
+        }
+        continue;
       }
 
       for (uint32_t J = 0; J < NNu; J++) {

@@ -91,18 +91,24 @@ __host__ __device__ void apply_column(const TangentAction<F> & tangent, uint32_t
   for (uint32_t m = 0; m < uq; m++) { entry(dU, cj, m) = psi[m]; }
   action_output_t<F> f = tangent.action(q, dU);
   for (uint32_t ci = 0; ci < traits::test_components; ci++) {
-    for (uint32_t k = 0; k < tq; k++) { out[ci][k] = entry(f, ci, k); }
+    vec<tq> v;
+    for (uint32_t k = 0; k < tq; k++) { v[k] = entry(f, ci, k); }
+    out[ci] = v;
   }
 }
 
 template < uint32_t tq, uint32_t uq, typename view_t >
 __host__ __device__ void apply_column(const view_t & C, uint32_t q, uint32_t cj, const vec<uq> & psi, vec<tq> * out) {
+  // each out[ci] is built in registers and stored whole: storing its entries
+  // one at a time and reading them back as a vector stalls store forwarding
   for (uint32_t ci = 0; ci < C.shape[1]; ci++) {
+    vec<tq> v;
     for (uint32_t k = 0; k < tq; k++) {
       double s = 0.0;
       for (uint32_t m = 0; m < uq; m++) { s += C(q, ci, k, cj, m) * psi[m]; }
-      out[ci][k] = s;
+      v[k] = s;
     }
+    out[ci] = v;
   }
 }
 

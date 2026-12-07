@@ -91,6 +91,7 @@ void assemble_residual(nd::view<double, 2, memory::space::gpu> r, const ElementR
 
 template <>
 void assemble(sparse_matrix<memory::space::gpu> & A, const ElementMatrices<memory::space::gpu> & em, const Domain<memory::space::gpu> & domain) {
+  if (A.nnz > 0) { zero(A.values); }
   impl::assemble_by_geometry(A, em, domain, [&](uint32_t num_rows, auto K, auto trial_ids, const Domain<memory::space::gpu>::AssemblyLUT & lut) {
     nd::array<uint32_t, 1, memory::space::gpu> max_row_length_d({1});
     zero(max_row_length_d);

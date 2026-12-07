@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 // Sparse matrix integration experiments (CUDA backend).
@@ -1334,7 +1335,7 @@ void run_case(CaseInfo info, const Mesh<> & mesh, JacModel jac_model, int warmup
          (unsigned long long)info.num_unknowns);
 
   //////////////////////////////////////////////////////////////////////////////
-  // library baseline (+ its TestShapeMode knob, experiment 3)
+  // library baseline
   //////////////////////////////////////////////////////////////////////////////
 
   nd::array<double, 3, gpu_mem> du_q = evaluate(grad(d_u), d_domain);
@@ -1345,30 +1346,15 @@ void run_case(CaseInfo info, const Mesh<> & mesh, JacModel jac_model, int warmup
 
   auto fill = integrate(dot(grad(phi), dflux_lib, grad(phi)), d_domain);
 
-  const std::pair<TestShapeMode, const char *> lib_modes[4] = {
-    {TestShapeMode::MinimalGlobal, "lib:MinimalGlobal"},
-    {TestShapeMode::MinimalShared, "lib:MinimalShared"},
-    {TestShapeMode::OnTheFlyGlobal, "lib:OnTheFlyGlobal"},
-    {TestShapeMode::OnTheFlyShared, "lib:OnTheFlyShared"},
-  };
-
-  // full warmup sweep before timing anything (GPU clock ramp!)
-  for (auto [mode, name] : lib_modes) {
-    set_test_shape_mode(mode);
-    fill(d_K);
-  }
+  // warmup before timing anything (GPU clock ramp!)
+  fill(d_K);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   const char * only_early = getenv("SPMAT_ONLY");
-  if (!only_early || strncmp(only_early, "lib:", 4) == 0) {
-    for (auto [mode, name] : lib_modes) {
-      if (only_early && strcmp(only_early, name) != 0) { continue; }
-      set_test_shape_mode(mode);
-      double t = bench_gpu([&]() { fill(d_K); }, warmup, reps);
-      report_time(info, "spmat", name, "total", t);
-    }
+  if (!only_early || strcmp(only_early, "lib") == 0) {
+    double t = bench_gpu([&]() { fill(d_K); }, warmup, reps);
+    report_time(info, "spmat", "lib", "total", t);
   }
-  set_test_shape_mode(TestShapeMode::MinimalGlobal);
 
   fill(d_K);
   nd::array<double, 1, cpu_mem> K_ref = d_K.values;

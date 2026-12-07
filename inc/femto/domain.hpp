@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -139,20 +140,6 @@ template < memory::space mem_space >
 inline DomainWithType<mem_space> isoparametric(const Domain<mem_space> & domain) {
   return DomainWithType<mem_space>(DomainType::ISOPARAMETRIC, domain);
 }
-
-// how the sparse matrix assembly kernels evaluate *test* basis functions.
-// Tabulating them trades arithmetic for memory traffic; on the GPU the data can
-// additionally live in shared memory or stay in const global memory and rely on
-// the L1 cache to amortize reuse within a block.
-enum class TestShapeMode : uint32_t {
-  MinimalShared  = 0,  // minimal tables (1D factors for tensor-product elements), staged in shared memory
-  MinimalGlobal  = 1,  // the same tables, read from const global memory
-  OnTheFlyShared = 2,  // only quadrature points staged, shape functions evaluated on demand
-  OnTheFlyGlobal = 3,  // quadrature points in const global memory, evaluated on demand
-};
-
-TestShapeMode get_test_shape_mode();
-void set_test_shape_mode(TestShapeMode mode);
 
 namespace impl {
 

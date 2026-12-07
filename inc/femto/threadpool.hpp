@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -27,7 +28,7 @@ namespace threadpool {
   }
 
   template < typename callable >
-  void block_parallel_for(uint32_t n, const callable & func) {
+  void block_parallel_for(uint32_t n, const callable & func, uint32_t /*num_blocks*/ = 0) {
     func(uint32_t(0), n);
   }
 
@@ -44,10 +45,12 @@ namespace threadpool {
     bs_pool().wait();
   }
 
+  // num_blocks: how many contiguous blocks [0, n) is split into, by default
+  // one per thread; more blocks balance uneven per-index work
   template < typename callable >
-  void block_parallel_for(uint32_t n, const callable & func) {
+  void block_parallel_for(uint32_t n, const callable & func, uint32_t num_blocks = 0) {
     if (n == 0) { return; }
-    bs_pool().detach_blocks<uint32_t>(0, n, func);
+    bs_pool().detach_blocks<uint32_t>(0, n, func, num_blocks);
     bs_pool().wait();
   }
 
