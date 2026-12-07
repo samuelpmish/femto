@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -452,6 +453,8 @@ ElementMatrices<memory::space::gpu> element_matrices(
   FEMTO_ASSERT(test_nodes > 0, "element_integrate: no supported elements in the domain");
 
   ElementMatrices<memory::space::gpu> out;
+  out.test_space = phi;
+  out.trial_space = psi;
   out.K.resize({num_elements, phi.components * psi.components, test_nodes * trial_nodes});
   out.test_ids.resize({num_elements, test_nodes});
   out.trial_ids.resize({num_elements, trial_nodes});

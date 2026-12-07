@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -127,7 +128,17 @@ struct ElementMatrices {
   nd::array<double, 3, mem_space> K;
   nd::array<uint32_t, 2, mem_space> test_ids;
   nd::array<uint32_t, 2, mem_space> trial_ids;
+  FunctionSpace test_space;
+  FunctionSpace trial_space;
 };
+
+// adds the element matrices into A without atomics, in a fixed order (by
+// geometry, then by element), so the result is bitwise reproducible.  Each
+// test dof's rows are gathered from Domain::get()'s dof -> element table, so A
+// must have the pattern of blank_sparse_matrix(em.test_space, em.trial_space,
+// domain); it is given that pattern if it has none yet
+template < memory::space mem_space >
+void assemble(sparse_matrix<mem_space> & A, const ElementMatrices<mem_space> & em, const Domain<mem_space> & domain);
 
 namespace impl {
 

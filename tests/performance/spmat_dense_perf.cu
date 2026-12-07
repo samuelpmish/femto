@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2023-2026 Sam Mish
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 // CSR scatter vs element-matrix store: the library's CUDA sparse matrix
@@ -102,25 +103,15 @@ static void run_pair(const char * label, const WeightedIntegrand<BasisFunctionOp
   };
   double t_dense = bench(dense, reps);
 
-  // verify: assemble K_e on the host into K's pattern
+  // deterministic assembly of K_e into K's pattern (femto::assemble), verified against the CSR kernel
+  sparse_matrix<memory::space::gpu> A = K;
+  dwt.domain.get(Geometry::Tetrahedron, family, phi.degree);  // build the gather tables outside the timing
+  dwt.domain.get(Geometry::Hexahedron, family, phi.degree);
+  double t_assemble = bench([&]() { assemble(A, em, dwt.domain); }, reps);
   sparse_matrix<> Kh = K;
-  nd::array<double, 3, memory::space::cpu> Ke_h = em.K;
-  nd::array<uint32_t, 2, memory::space::cpu> tid_h = em.test_ids, uid_h = em.trial_ids;
-  std::vector<double> A(Kh.nnz, 0.0);
-  for (uint32_t e = 0; e < nelem; e++)
-    for (uint32_t I = 0; I < nodes; I++)
-      for (uint32_t i = 0; i < comps; i++) {
-        int row = int(tid_h(e, I) * comps + i);
-        for (uint32_t J = 0; J < nodes; J++)
-          for (uint32_t j = 0; j < comps; j++) {
-            int col = int(uid_h(e, J) * comps + j);
-            int lo = Kh.row_ptr[row], hi = Kh.row_ptr[row + 1];
-            while (lo < hi) { int mid = (lo + hi) / 2; if (Kh.col_ind[mid] < col) lo = mid + 1; else hi = mid; }
-            A[lo] += Ke_h(e, i * comps + j, I * nodes + J);
-          }
-      }
+  sparse_matrix<> Ah = A;
   double num = 0.0, den = 0.0;
-  for (size_t k = 0; k < Kh.nnz; k++) { double d = A[k] - Kh.values[k]; num += d * d; den += Kh.values[k] * Kh.values[k]; }
+  for (size_t k = 0; k < Kh.nnz; k++) { double d = Ah.values[k] - Kh.values[k]; num += d * d; den += Kh.values[k] * Kh.values[k]; }
   // compulsory traffic: K_e + id stores, qdata + connectivity reads
   double write_bytes = double(em.K.size()) * 8.0 + 2.0 * double(nelem) * nodes * 4.0;
   const bool tets = dwt.domain.mesh[Geometry::Tetrahedron].shape[0] > 0;
@@ -129,8 +120,8 @@ static void run_pair(const char * label, const WeightedIntegrand<BasisFunctionOp
   double read_bytes = double(integrand.qdata.size()) * 8.0
                     + double(nelem) * conn_row * sizeof(Connection);
   double total_bytes = write_bytes + read_bytes;
-  printf("RESULT,%s,csr_ms,%.4f,dense_ms,%.4f,speedup,%.3f,K_e_GB,%.3f,write_GBps,%.1f,total_GBps,%.1f,rel_err,%.2e,nnz,%zu\n",
-         label, t_csr, t_dense, t_csr / t_dense, double(em.K.size()) * 8.0e-9,
+  printf("RESULT,%s,csr_ms,%.4f,dense_ms,%.4f,assemble_ms,%.4f,two_pass_vs_csr,%.3f,K_e_GB,%.3f,write_GBps,%.1f,total_GBps,%.1f,rel_err,%.2e,nnz,%zu\n",
+         label, t_csr, t_dense, t_assemble, t_csr / (t_dense + t_assemble), double(em.K.size()) * 8.0e-9,
          write_bytes / (t_dense * 1e-3) * 1e-9, total_bytes / (t_dense * 1e-3) * 1e-9,
          std::sqrt(num / den), size_t(Kh.nnz));
 }
