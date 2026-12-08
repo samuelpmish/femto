@@ -130,6 +130,12 @@ void batched_element_matrices(nd::view<double, 3> K_e,
 
   threadpool::block_parallel_for(num_elements, [&](uint32_t e_start, uint32_t e_end) {
 
+    // each worker reads its own copy of the tangent (a view's shape and
+    // strides, or an action's captures): read through the caller's reference
+    // they share a cache line with whatever else lives there, and a write to
+    // it by another thread made apply_column 3x slower
+    const tangent_t local_tangent = tangent;
+
     nd::array<trial_Atype, 1, memory::space::cpu> trialA_q;
     nd::array<test_Atype, 1, memory::space::cpu> testA_q;
     nd::array<vec<gdim>, 2, memory::space::cpu> dX_dxi_q;
@@ -200,7 +206,7 @@ void batched_element_matrices(nd::view<double, 3> K_e,
               psi_table, trial_space.degree, q1D, q, J, transformation[J]);
             if (spatial) { psi = right_multiply(psi, trialA_q[q]); }
             for (uint32_t cj = 0; cj < NCu; cj++) {
-              apply_column<tq, uq>(tangent, qoffset + e * qpts_per_element + q, cj, psi, column.data());
+              apply_column<tq, uq>(local_tangent, qoffset + e * qpts_per_element + q, cj, psi, column.data());
               for (uint32_t ci = 0; ci < NCt; ci++) {
                 DB(q, ci * NCu + cj, J) = spatial ? left_multiply(testA_q[q], column[ci]) : column[ci];
               }
@@ -250,7 +256,7 @@ void batched_element_matrices(nd::view<double, 3> K_e,
               psi_table, trial_space.degree, q1D, q, J, transformation[J]);
             if (spatial) { psi = right_multiply(psi, trialA_q[q]); }
 
-            apply_column<tq, uq>(tangent, qoffset + e * qpts_per_element + q, cj, psi, column.data());
+            apply_column<tq, uq>(local_tangent, qoffset + e * qpts_per_element + q, cj, psi, column.data());
 
             for (uint32_t ci = 0; ci < NCt; ci++) {
               flux(ci, q) = spatial ? left_multiply(testA_q[q], column[ci]) : column[ci];
